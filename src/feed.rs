@@ -347,3 +347,28 @@ fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Feed, &'static
     }
     Ok(parsed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_rss_siblings_preserve_valid_announcements() {
+        let fixture = include_str!("../tests/fixtures/claude.xml");
+        for bad in [
+            "<item><title>X</title><title>Y</title></item>",
+            "<item><description><p>Text</p></description></item>",
+        ] {
+            for body in [
+                fixture.replace("<channel>", &format!("<channel>{bad}")),
+                fixture.replace("</channel>", &format!("{bad}</channel>")),
+            ] {
+                let feed = parse(Source::Claude, &body, OffsetDateTime::UNIX_EPOCH).unwrap();
+                assert!(feed.degraded);
+                assert_eq!(feed.events.len(), 1);
+                assert_eq!(feed.events[0].status, Status::Announced);
+                assert_eq!(feed.events[0].kind, Kind::BonusUsage);
+            }
+        }
+    }
+}

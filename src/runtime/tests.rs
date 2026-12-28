@@ -670,3 +670,106 @@ fn transition_cancels_stale_retry() {
     assert_eq!(posts.len(), 2);
     assert!(posts[1].body.contains("18:00:00"));
 }
+
+#[test]
+fn agreed_schedule_replaces_old_time_in_either_order() {
+    let mut failures = Vec::new();
+    for tracker_first in [true, false] {
+        for tracker_moves_first in [false, true] {
+            for minute in [55, 50, 49] {
+                let db = Sqlite::new();
+                let original = "2026-12-29T12:00:00Z";
+                let revised = format!("2026-12-29T11:{minute}:00Z");
+                let plan = r#"{"events":[{"id":"plan","scope":"weekly","type":"announcement","effective_at":"2026-12-29T12:00:00Z"}]}"#;
+                let tracker = "<rss><channel><item><title>Codex weekly reset scheduled</title><link>https://example.org/a</link><guid>a</guid><pubDate>2026-12-29T12:00:00Z</pubDate></item></channel></rss>";
+                let moved_plan = plan.replace(original, &revised);
+                let moved_tracker = tracker.replace(original, &revised);
+                let mut feeds = Fixtures::default();
+                tick(&db, &feeds, NOW);
+                if tracker_first {
+                    feeds.tracker = tracker;
+                } else {
+                    feeds.codex = plan;
+                }
+                tick(&db, &feeds, NOW + 300);
+                feeds.tracker = tracker;
+                feeds.codex = plan;
+                tick(&db, &feeds, NOW + 600);
+                assert_eq!(feeds.posts.borrow().len(), 1);
+                if tracker_moves_first {
+                    feeds.tracker = &moved_tracker;
+                } else {
+                    feeds.codex = &moved_plan;
+                }
+                tick(&db, &feeds, NOW + 900);
+                feeds.tracker = &moved_tracker;
+                feeds.codex = &moved_plan;
+                for step in [1200, 1500] {
+                    tick(&db, &feeds, NOW + step);
+                    let current = get(&db, "/v1/current", NOW + step).1;
+                    let time = &current["events"][0]["effective_at"];
+                    if time != &revised || feeds.posts.borrow().len() != 2 {
+                        failures.push((
+                            tracker_first,
+                            tracker_moves_first,
+                            minute,
+                            step,
+                            time.clone(),
+                            feeds.posts.borrow().len(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn malformed_rss_still_delivers_one_alert() {
+    for bad in [
+        "<item><title>X</title><title>Y</title></item>",
+        "<item><description><p>Text</p></description></item>",
+    ] {
+        let db = Sqlite::new();
+        let body = CLAUDE.replace("</channel>", &format!("{bad}</channel>"));
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.claude = &body;
+        tick(&db, &feeds, NOW + 300);
+        tick(&db, &feeds, NOW + 600);
+        assert_eq!(get(&db, "/health", NOW + 600).0, 503);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn conflicting_schedule_ids_do_not_repeat_alerts() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.codex = r#"{"events":[{"id":"plan","type":"announcement","effective_at":"2026-12-29T22:00:00Z"},{"id":"plan","type":"announcement","effective_at":"2026-12-29T18:00:00Z"}]}"#;
+    tick(&db, &feeds, NOW + 300);
+    let count = feeds.posts.borrow().len();
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(feeds.posts.borrow().len(), count);
+    assert_eq!(get(&db, "/health", NOW + 600).0, 503);
+}
+
+#[test]
+fn broken_forecast_keeps_last_good_prediction() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures {
+        codex: r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"2026-12-30T12:00:00Z"}}"#,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    feeds.codex =
+        r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"invalid"}}"#;
+    tick(&db, &feeds, NOW + 300);
+    assert_eq!(get(&db, "/health", NOW + 300).0, 503);
+    assert_eq!(
+        get(&db, "/v1/current", NOW + 300).1["events"][0]["status"],
+        "predicted"
+    );
+}

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "check_again_after": 300,
+  "codex": {
+    "status": "estimate",
+    "next": null,
+    "next_source": null,
+    "estimate": {"from": "2026-12-28T18:00:00Z", "to": "2026-12-28T18:00:00Z"},
+    "last": {"at": "2026-12-28T00:04:56Z", "source": "https://example.org/last"}
+  },
+  "claude": {"status": "none", "claim": {"at": "2026-12-28T12:00:00Z"}},
+  "antigravity": {"status": "none"},
+  "grok": {"status": "announced", "next": "2026-12-29T00:00:00Z", "next_source": "https://example.org/grok"}
+}

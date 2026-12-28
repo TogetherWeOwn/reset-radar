@@ -40,18 +40,24 @@ impl Database for D1Database {
     }
 }
 
-pub async fn start_poll(db: &impl Database, source: Source, now: i64) -> Result<bool> {
+#[derive(Deserialize)]
+pub struct Poll {
+    pub etag: Option<String>,
+    pub check_again_after: Option<i64>,
+}
+
+pub async fn start_poll(db: &impl Database, source: Source, now: i64) -> Result<Option<Poll>> {
     let claim = Statement {
         sql: "UPDATE sources SET attempted_at=?2, next_poll=(CAST(?2 AS INTEGER)/300+1)*300
-              WHERE name=?1 AND next_poll<=?2 RETURNING name",
+              WHERE name=?1 AND next_poll<=?2 RETURNING etag, check_again_after",
         args: vec![json!(source), json!(now)],
     };
-    Ok(!db.batch::<Value>(&[claim]).await?.is_empty())
+    Ok(db.batch(&[claim]).await?.pop())
 }
 
 pub async fn failed(db: &impl Database, source: Source, now: i64, retry_at: i64) -> Result<()> {
     db.batch::<Value>(&[Statement {
-        sql: "UPDATE sources SET failed_at=?2, next_poll=max(next_poll, ?3)
+        sql: "UPDATE sources SET failed_at=?2, etag=NULL, next_poll=max(next_poll, ?3)
               WHERE name=?1 AND attempted_at=?2",
         args: vec![json!(source), json!(now), json!(retry_at)],
     }])
@@ -64,6 +70,7 @@ pub async fn save(
     source: Source,
     now: i64,
     feed: Feed,
+    etag: Option<&str>,
     notify: bool,
 ) -> Result<()> {
     let mut reports = Vec::new();
@@ -81,6 +88,19 @@ pub async fn save(
         }));
     }
     let mut batch = Vec::new();
+    if !feed.withdrawn.is_empty() {
+        batch.push(Statement {
+            sql: "UPDATE reports SET active=0 WHERE source=?1 AND active=1
+                  AND (SELECT body->>'provider' FROM events WHERE id=reports.event_id)
+                      IN (SELECT value FROM json_each(?3))
+                  AND EXISTS (SELECT 1 FROM sources WHERE name=?1 AND attempted_at=?2)",
+            args: vec![
+                json!(source),
+                json!(now),
+                json!(serde_json::to_string(&feed.withdrawn)?),
+            ],
+        });
+    }
     if source == Source::Codex && !feed.degraded {
         batch.push(Statement {
             sql: "UPDATE reports SET active=0 WHERE source=?1 AND active=1 AND predicted=1
@@ -102,9 +122,18 @@ pub async fn save(
         ],
     });
     batch.push(Statement {
-        sql: "UPDATE sources SET succeeded_at=?2, failed_at=CASE WHEN ?3 THEN ?2 ELSE failed_at END
+        sql:
+            "UPDATE sources SET succeeded_at=?2, failed_at=CASE WHEN ?3 THEN ?2 ELSE failed_at END,
+                     etag=CASE WHEN NOT ?3 THEN ?4 END, check_again_after=?5,
+                     next_poll=coalesce(?2 + ?5, next_poll)
               WHERE name=?1 AND attempted_at=?2",
-        args: vec![json!(source), json!(now), json!(i32::from(feed.degraded))],
+        args: vec![
+            json!(source),
+            json!(now),
+            json!(i32::from(feed.degraded)),
+            json!(etag),
+            json!(feed.check_again_after),
+        ],
     });
     db.batch::<Value>(&batch).await?;
     Ok(())
@@ -117,19 +146,23 @@ pub struct Freshness {
     pub succeeded_at: Option<i64>,
     pub failed_at: Option<i64>,
     pub next_poll: i64,
+    #[serde(skip_serializing)]
+    check_again_after: Option<i64>,
     #[serde(default)]
     pub stale: bool,
 }
 
 pub async fn freshness(db: &impl Database, now: i64) -> Result<Vec<Freshness>> {
     let mut rows = db.batch::<Freshness>(&[Statement {
-        sql: "SELECT name, attempted_at, succeeded_at, failed_at, next_poll FROM sources ORDER BY name",
+        sql: "SELECT name, attempted_at, succeeded_at, failed_at, next_poll, check_again_after FROM sources ORDER BY name",
         args: vec![],
     }]).await?;
     for row in &mut rows {
+        // A non-aligned interval can fall between two five-minute cron ticks.
+        let timeout = 900.max(row.check_again_after.unwrap_or_default() + 300);
         row.stale = row
             .succeeded_at
-            .is_none_or(|last| now - last >= 900 || row.failed_at.is_some_and(|t| t >= last));
+            .is_none_or(|last| now - last >= timeout || row.failed_at.is_some_and(|t| t >= last));
     }
     Ok(rows)
 }

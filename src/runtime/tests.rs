@@ -15,6 +15,7 @@ const CODEX: &str = include_str!("../../tests/fixtures/codex.json");
 const TRACKER: &str = include_str!("../../tests/fixtures/tracker.xml");
 const CLAUDE: &str = include_str!("../../tests/fixtures/claude.xml");
 const MUSE: &str = include_str!("../../tests/fixtures/musecode.xml");
+const INDEX: &str = include_str!("../../tests/fixtures/index.json");
 const QUIET: &str = r#"{"signal":null,"events":[],"radar_context":[]}"#;
 const EMPTY_RSS: &str = "<rss><channel/></rss>";
 const KEY: &str = "local-test-key";
@@ -69,6 +70,8 @@ struct Fixtures<'a> {
     tracker: &'a str,
     claude: &'a str,
     musecode: &'a str,
+    index: &'a str,
+    index_tags: RefCell<Vec<Option<String>>>,
     response: u16,
     posts: RefCell<Vec<Sent>>,
 }
@@ -80,6 +83,8 @@ impl Default for Fixtures<'_> {
             tracker: EMPTY_RSS,
             claude: EMPTY_RSS,
             musecode: EMPTY_RSS,
+            index: INDEX,
+            index_tags: RefCell::default(),
             response: 204,
             posts: RefCell::default(),
         }
@@ -100,16 +105,21 @@ impl Http for Fixtures<'_> {
         })
         .await;
         let (status, body) = match request {
-            Outbound::Feed(source) => {
+            Outbound::Feed(source, etag) => {
                 let body = match source {
                     Source::Codex => self.codex,
                     Source::Tracker => self.tracker,
                     Source::Claude => self.claude,
                     Source::Musecode => self.musecode,
+                    Source::Index => {
+                        self.index_tags.borrow_mut().push(etag.map(str::to_owned));
+                        self.index
+                    }
                 };
                 match body {
                     "outage" => return Err("timeout".into()),
                     "limit" => (429, ""),
+                    "unchanged" => (304, ""),
                     _ => (200, body),
                 }
             }
@@ -126,6 +136,7 @@ impl Http for Fixtures<'_> {
         };
         Ok(Reply {
             status,
+            etag: (status == 200).then(|| r#""v1""#.into()),
             body: body.into(),
             retry_after: (status == 429).then(|| "900".into()),
         })
@@ -206,7 +217,7 @@ fn outages_keep_last_good_data_and_first_success_is_per_source() {
     tick(&db, &feeds, NOW);
     let (status, health) = get(&db, "/health", NOW);
     assert_eq!(status, 503);
-    assert_eq!(health["sources"].as_array().unwrap().len(), 4);
+    assert_eq!(health["sources"].as_array().unwrap().len(), 5);
     let mut snapshot = get(&db, "/v1/current", NOW).1;
     assert_eq!(snapshot["events"].as_array().unwrap().len(), 2);
     feeds.codex = "limit";
@@ -301,10 +312,11 @@ fn concurrent_runs_and_crashed_senders_converge() {
             store::start_poll(&db, Source::Claude, NOW + 300)
                 .await
                 .unwrap()
+                .is_some()
         );
         let observed = OffsetDateTime::from_unix_timestamp(NOW + 300).unwrap();
         let events = feed::parse(Source::Claude, CLAUDE, observed).unwrap();
-        store::save(&db, Source::Claude, NOW + 300, events, true)
+        store::save(&db, Source::Claude, NOW + 300, events, None, true)
             .await
             .unwrap();
         let first = store::claim(&db, NOW + 300).await.unwrap().pop().unwrap();
@@ -464,14 +476,22 @@ fn a_delayed_poll_cannot_overwrite_a_newer_result() {
             store::start_poll(&db, Source::Codex, NOW - 300)
                 .await
                 .unwrap()
+                .is_some()
         );
         run(&db, &feeds, NOW, None).await.unwrap();
         store::failed(&db, Source::Codex, NOW - 300, NOW + 3600)
             .await
             .unwrap();
-        store::save(&db, Source::Codex, NOW - 300, feed::Feed::default(), true)
-            .await
-            .unwrap();
+        store::save(
+            &db,
+            Source::Codex,
+            NOW - 300,
+            feed::Feed::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
     });
     let (status, health) = get(&db, "/health", NOW);
     assert_eq!(status, 200);
@@ -850,4 +870,251 @@ fn rss_document_boundaries_allow_only_xml_miscellany() {
         }
     }
     assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+fn index_promise() -> Value {
+    let mut list: Value = serde_json::from_str(INDEX).unwrap();
+    list["codex"] = json!({
+        "status":"announced", "next":"2026-12-29T00:00:00Z",
+        "next_source":"https://example.org/plan"
+    });
+    list
+}
+
+fn index_tick(db: &Sqlite, list: &Value, now: i64) -> Value {
+    tick(
+        db,
+        &Fixtures {
+            index: &list.to_string(),
+            ..Default::default()
+        },
+        now,
+    );
+    get(db, "/v1/current", now).1["events"].clone()
+}
+
+#[test]
+fn index_promise_moves_earlier_with_a_new_post() {
+    assert_eq!(
+        Source::Index.url(),
+        "https://theresetcompany.ai/api/v1/resets.json"
+    );
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    let events = index_tick(&db, &list, NOW);
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    let event = &events[0];
+    assert_eq!(event["provider"], "codex");
+    assert_eq!(event["scope"], "all");
+    assert_eq!(event["kind"], "reset");
+    assert_eq!(event["status"], "announced");
+    assert_eq!(event["effective_at"], "2026-12-29T00:00:00Z");
+    let urls = event["evidence_urls"].as_array().unwrap();
+    assert_eq!(urls.len(), 2);
+    assert!(urls.contains(&json!("https://example.org/plan")));
+    assert!(urls.contains(&json!("https://theresetcompany.ai")));
+    list["codex"]["next"] = json!("2026-12-28T23:55:00Z");
+    list["codex"]["next_source"] = json!("https://example.org/earlier");
+    let moved = index_tick(&db, &list, NOW + 300);
+    assert_eq!(moved.as_array().unwrap().len(), 1);
+    assert_eq!(moved[0]["effective_at"], list["codex"]["next"]);
+    assert!(
+        moved[0]["evidence_urls"]
+            .as_array()
+            .unwrap()
+            .contains(&list["codex"]["next_source"])
+    );
+    assert_eq!(index_tick(&db, &list, NOW + 600), moved);
+    let history = get(&db, "/v1/events", NOW + 600).1;
+    assert_eq!(history["events"], json!([moved[0], event]));
+}
+
+#[test]
+fn index_overdue_keeps_a_promise_until_none_or_estimate() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    list["codex"]["next"] = json!("2026-12-28T12:06:00Z");
+    list["claude"] = list["codex"].clone();
+    list["codex"] = json!({"status":"none"});
+    let original = index_tick(&db, &list, NOW);
+    assert_eq!(original[0]["provider"], "claude");
+    list["claude"] = json!({"status":"overdue"});
+    assert_eq!(index_tick(&db, &list, NOW + 300), original);
+    assert_eq!(get(&db, "/health", NOW + 300).0, 200);
+    list["claude"] = json!({"status":"none"});
+    assert_eq!(index_tick(&db, &list, NOW + 600), json!([]));
+    assert_eq!(get(&db, "/v1/events", NOW + 600).1["events"], original);
+    let new = index_tick(&db, &index_promise(), NOW + 900);
+    assert_eq!(new[0]["provider"], "codex");
+    let quiet = serde_json::from_str(INDEX).unwrap();
+    assert_eq!(index_tick(&db, &quiet, NOW + 1200), json!([]));
+    assert_eq!(
+        get(&db, "/v1/events", NOW + 1200).1["events"],
+        json!([new[0], original[0]])
+    );
+}
+
+#[test]
+fn index_broken_block_preserves_only_that_providers_promise() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    list["claude"] = list["codex"].clone();
+    let first = index_tick(&db, &list, NOW);
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    let codex = first
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["provider"] == "codex")
+        .unwrap();
+    list["antigravity"] = list["codex"].clone();
+    list["claude"] = json!({"status":"estimate"});
+    list["codex"]["next"] = json!("broken");
+    let events = index_tick(&db, &list, NOW + 300);
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(events[0]["provider"], "antigravity");
+    assert_eq!(&events[1], codex);
+    let (status, health) = get(&db, "/health", NOW + 300);
+    assert_eq!(status, 503);
+    let index = health["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "index")
+        .unwrap();
+    assert_eq!(index["succeeded_at"], NOW + 300);
+    assert_eq!(index["failed_at"], NOW + 300);
+}
+
+#[test]
+fn index_merges_another_sources_promise_within_ten_minutes() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let feeds = Fixtures {
+        codex: r#"{"events":[{"id":"a","type":"announcement","effective_at":"2026-12-28T23:50:00Z","url":"https://example.org/other"}]}"#,
+        index: &plan,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let history = get(&db, "/v1/events", NOW).1;
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    let urls = history["events"][0]["evidence_urls"].as_array().unwrap();
+    assert!(urls.contains(&json!("https://example.org/other")));
+    assert!(urls.contains(&json!("https://example.org/plan")));
+    assert!(urls.contains(&json!("https://theresetcompany.ai")));
+}
+
+#[test]
+fn index_conditional_requests_keep_data_and_drop_etags_after_failures() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures {
+        index: &plan,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let first = get(&db, "/v1/current", NOW).1["events"].clone();
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(*feeds.index_tags.borrow(), [None]);
+    for (step, body, status, tag) in [
+        (1, "unchanged", 200, true),
+        (2, "outage", 503, true),
+        (3, &plan[..], 200, false),
+        (4, "{", 503, true),
+        (5, &plan[..], 200, false),
+        (6, "limit", 503, true),
+        (9, &plan[..], 200, false),
+    ] {
+        feeds.index = body;
+        let now = NOW + step * 300;
+        tick(&db, &feeds, now);
+        assert_eq!(get(&db, "/health", now).0, status);
+        assert_eq!(get(&db, "/v1/current", now).1["events"], first);
+        assert_eq!(
+            feeds.index_tags.borrow().last().unwrap().as_deref(),
+            tag.then_some(r#""v1""#)
+        );
+        if body == "limit" {
+            let count = feeds.index_tags.borrow().len();
+            tick(&db, &feeds, now + 600);
+            assert_eq!(feeds.index_tags.borrow().len(), count);
+        }
+    }
+}
+
+#[test]
+fn index_honors_bounded_poll_intervals() {
+    let db = Sqlite::new();
+    let mut now = NOW + 17;
+    let mut list = index_promise();
+    for (delay, expected) in [(60, 300), (900, 900), (7200, 3600)] {
+        list["check_again_after"] = json!(delay);
+        let body = list.to_string();
+        let feeds = Fixtures {
+            index: &body,
+            ..Default::default()
+        };
+        tick(&db, &feeds, now);
+        assert_eq!(feeds.index_tags.borrow().len(), 1);
+        now += expected;
+        tick(&db, &feeds, now - 1);
+        assert_eq!(feeds.index_tags.borrow().len(), 1);
+    }
+    let mut feeds = Fixtures {
+        index: "outage",
+        ..Default::default()
+    };
+    tick(&db, &feeds, now);
+    assert_eq!(feeds.index_tags.borrow().len(), 1);
+    feeds.index = INDEX;
+    tick(&db, &feeds, now + 300);
+    assert_eq!(feeds.index_tags.borrow().len(), 2);
+}
+
+#[test]
+fn index_health_stays_fresh_for_a_day_then_detects_a_missed_poll() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    list["check_again_after"] = json!(3600);
+    let body = list.to_string();
+    let mut feeds = Fixtures {
+        index: &body,
+        ..Default::default()
+    };
+    for elapsed in (0..=86400).step_by(300) {
+        let now = NOW + elapsed;
+        tick(&db, &feeds, now);
+        assert_eq!(get(&db, "/health", now).0, 200, "elapsed {elapsed}");
+        feeds.index = "unchanged";
+    }
+    assert_eq!(feeds.index_tags.borrow().len(), 25);
+    let missed = NOW + 86400 + 3900;
+    for source in Source::ALL {
+        if source != Source::Index {
+            block_on(poll(&db, &feeds, source, missed, false)).unwrap();
+        }
+    }
+    let (status, health) = get(&db, "/health", missed);
+    assert_eq!(status, 503);
+    for source in health["sources"].as_array().unwrap() {
+        assert_eq!(source["stale"], source["name"] == "index");
+    }
+}
+
+#[test]
+fn readme_explains_how_to_find_an_index_promise() {
+    let readme = include_str!("../../README.md");
+    assert!(readme.contains(&format!("| `index` | {} |", Source::Index.url())));
+    assert!(readme.contains("[Data from The Reset Index](https://theresetcompany.ai)"));
+    assert!(readme.split("\n\n").any(|paragraph| {
+        [
+            "/v1/current",
+            "`reset`",
+            "`announced`",
+            "`effective_at`",
+            "future",
+        ]
+        .iter()
+        .all(|term| paragraph.contains(term))
+    }));
 }

@@ -9,6 +9,8 @@ use time::{
 #[derive(Default)]
 pub struct Feed {
     pub events: Vec<Event>,
+    pub withdrawn: Vec<Provider>,
+    pub check_again_after: Option<i64>,
     pub degraded: bool,
 }
 
@@ -20,6 +22,7 @@ pub fn parse(
     let now = observed_at.to_offset(UtcOffset::UTC);
     let mut feed = match source {
         Source::Codex => codex(body, now),
+        Source::Index => index(body, now),
         Source::Tracker | Source::Claude | Source::Musecode => rss(source, body, now),
     }?;
     let events = &mut feed.events;
@@ -211,6 +214,60 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
         });
     }
     Ok(parsed)
+}
+
+fn index(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
+    let data: Value = serde_json::from_str(body).map_err(|_| "invalid Reset Index")?;
+    let providers = [
+        ("codex", Provider::Codex),
+        ("claude", Provider::Claude),
+        ("antigravity", Provider::Antigravity),
+    ];
+    if providers.iter().all(|(name, _)| data.get(*name).is_none()) {
+        return Err("missing Reset Index providers");
+    }
+    let delay = data["check_again_after"].as_i64().unwrap_or(900);
+    let mut feed = Feed {
+        check_again_after: Some(delay.clamp(300, 3600)),
+        ..Feed::default()
+    };
+    for (name, provider) in providers {
+        let block = &data[name];
+        match block["status"].as_str() {
+            Some("none" | "estimate") => feed.withdrawn.push(provider),
+            Some("overdue") => {}
+            Some("announced") if let Some((effective_at, post)) = promise(block) => {
+                feed.events.push(Event {
+                    id: name.into(),
+                    provider,
+                    scope: Scope::All,
+                    kind: Kind::Reset,
+                    status: Status::Announced,
+                    observed_at: now,
+                    effective_at,
+                    evidence_urls: vec![post.into(), "https://theresetcompany.ai".into()],
+                });
+            }
+            _ => feed.degraded = true,
+        }
+    }
+    Ok(feed)
+}
+
+fn promise(block: &Value) -> Option<(OffsetDateTime, &str)> {
+    let next = block["next"].as_str()?;
+    let post = block["next_source"].as_str()?;
+    // The time crate allows any byte between the date and time.
+    if !matches!(next.as_bytes().get(10), Some(b'T' | b't'))
+        || post.len() > 2048
+        || !crate::https(post)
+    {
+        return None;
+    }
+    let time = OffsetDateTime::parse(next, &Rfc3339)
+        .ok()?
+        .checked_to_offset(UtcOffset::UTC)?;
+    Some((time, post))
 }
 
 fn rss_items(body: &str) -> Result<Vec<&str>, &'static str> {
@@ -420,6 +477,41 @@ fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Feed, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_requires_rfc3339_and_an_https_post() {
+        let post = "https://example.org/post";
+        let next = "2026-12-29T01:00:00+01:00";
+        let parse_promise = |at: Option<&str>, url: &str| {
+            let body = serde_json::json!({
+                "check_again_after": 900,
+                "codex": {"status":"announced","next":at,"next_source":url},
+                "claude": {"status":"overdue"},
+                "antigravity": {"status":"none"},
+                "grok": {"status":"announced","next":next,"next_source":post}
+            });
+            parse(Source::Index, &body.to_string(), OffsetDateTime::UNIX_EPOCH).unwrap()
+        };
+        let good = parse_promise(Some(next), post);
+        assert!(!good.degraded);
+        assert_eq!(good.events.len(), 1);
+        assert_eq!(
+            good.events[0].effective_at.format(&Rfc3339).unwrap(),
+            "2026-12-29T00:00:00Z"
+        );
+        for bad in [
+            parse_promise(None, post),
+            parse_promise(Some("2026-12-29T00:00:00"), post),
+            parse_promise(Some("2026-12-29X00:00:00Z"), post),
+            parse_promise(Some("Tue, 29 Dec 2026 00:00:00 GMT"), post),
+            parse_promise(Some(next), "http://example.org/post"),
+            parse_promise(Some(next), "https://user@example.org/post"),
+            parse_promise(Some(next), ""),
+        ] {
+            assert!(bad.degraded);
+            assert!(bad.events.is_empty());
+        }
+    }
 
     #[test]
     fn malformed_rss_siblings_preserve_valid_announcements() {

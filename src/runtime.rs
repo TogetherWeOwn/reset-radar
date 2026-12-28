@@ -19,12 +19,13 @@ const USER_AGENT: &str = "ResetRadar/0.1 (+https://github.com/TogetherWeOwn/rese
 const MAX_BYTES: usize = 512 * 1024;
 
 enum Outbound<'a> {
-    Feed(Source),
+    Feed(Source, Option<&'a str>),
     Post(&'a str, Signed<'a>),
 }
 
 struct Reply {
     status: u16,
+    etag: Option<String>,
     retry_after: Option<String>,
     body: String,
 }
@@ -53,7 +54,12 @@ impl Http for Network {
         init.with_redirect(RequestRedirect::Manual);
         init.headers.set("User-Agent", USER_AGENT)?;
         let url = match request {
-            Outbound::Feed(source) => source.url(),
+            Outbound::Feed(source, etag) => {
+                if let Some(tag) = etag {
+                    init.headers.set("If-None-Match", tag)?;
+                }
+                source.url()
+            }
             Outbound::Post(url, signed) => {
                 init.with_method(Method::Post)
                     .with_body(Some(signed.body.into()));
@@ -94,6 +100,7 @@ impl Http for Network {
             }
             Ok(Reply {
                 status,
+                etag: response.headers().get("ETag")?,
                 retry_after,
                 body: String::from_utf8(body).map_err(|_| "invalid UTF-8")?,
             })
@@ -114,23 +121,33 @@ async fn poll(
     now: i64,
     notify: bool,
 ) -> Result<()> {
-    if !store::start_poll(db, source, now).await? {
+    let Some(claim) = store::start_poll(db, source, now).await? else {
         return Ok(());
-    }
+    };
     let observed = OffsetDateTime::from_unix_timestamp(now).map_err(|_| "bad clock")?;
-    let response = http.send(Outbound::Feed(source)).await;
-    if let Ok(reply) = &response
-        && reply.status == 200
-        && let Ok(feed) = feed::parse(source, &reply.body, observed)
-    {
-        if let Err(error) = store::save(db, source, now, feed, notify).await {
-            store::failed(db, source, now, now).await?;
-            return Err(error);
-        }
-        return Ok(());
+    let Ok(reply) = http
+        .send(Outbound::Feed(source, claim.etag.as_deref()))
+        .await
+    else {
+        return store::failed(db, source, now, now).await;
+    };
+    let etag = reply.etag.as_deref().filter(|_| source == Source::Index);
+    let (feed, etag) = match reply.status {
+        200 if let Ok(feed) = feed::parse(source, &reply.body, observed) => (feed, etag),
+        304 if source == Source::Index => (
+            feed::Feed {
+                check_again_after: claim.check_again_after,
+                ..Default::default()
+            },
+            etag.or(claim.etag.as_deref()),
+        ),
+        _ => return store::failed(db, source, now, reply.retry_at(now)).await,
+    };
+    if let Err(error) = store::save(db, source, now, feed, etag, notify).await {
+        store::failed(db, source, now, now).await?;
+        return Err(error);
     }
-    let retry = response.map_or(now, |reply| reply.retry_at(now));
-    store::failed(db, source, now, retry).await
+    Ok(())
 }
 
 async fn run(db: &impl Database, http: &impl Http, now: i64, hook: Option<&Webhook>) -> Result<()> {

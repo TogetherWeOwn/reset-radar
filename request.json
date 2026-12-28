@@ -1,0 +1,12 @@
+{
+ "request": "5b35563649444666",
+ "start_by": 1798427788,
+ "sha": "ece7d12a8d9c63d134c7cfeed0233615a7b59e3e",
+ "limit": 3600,
+ "cwd": ".",
+ "argv": [
+  "bash",
+  "-ec",
+  "set -e\nif ! command -v worker-build >/dev/null; then cargo install worker-build --version 0.9.0 --locked || exit 127; fi\nrustup target add wasm32-unknown-unknown || exit 127\nnpm install --prefix .wrangler/tools wrangler@4.170.0 node@24 || exit 127\nexport PATH=\"$PWD/.wrangler/tools/node_modules/.bin:$PATH\" WRANGLER_SEND_METRICS=false\nworker-build --release --no-opt . --locked\nnode tests/smoke.mjs\nsed -e 's|^main = .*|main = \"d1-test.mjs\"\\ncompatibility_flags = [\"nodejs_compat\"]|' -e '/^\\[build\\]/,+1d' wrangler.toml > smoke.toml\nnode --input-type=module <<'JS'\nimport fs from 'node:fs'\nconst read = path => fs.readFileSync(path,'utf8')\nconst fixture = Object.fromEntries(fs.readdirSync('tests/fixtures').map(f=>['tests/fixtures/'+f,read('tests/fixtures/'+f)]))\nconst smoke=read('tests/smoke.mjs')\nconst test=smoke.slice(smoke.indexOf('const fixtures')).replace('new D1Database()', 'bindings.DB').replace(/const \\{ default: Worker .*?;/,'').replace('new Worker({}, env)','new Worker(ctx, env)').replace('db.close();','')\nfs.writeFileSync('d1-test.mjs',`\nimport assert from \"node:assert/strict\";\nimport {createHmac} from \"node:crypto\";\nimport Worker from \"./build/index.js\";\nconst read = path => (${JSON.stringify(fixture)})[path];\nexport default {async fetch(req,bindings,ctx){\ntry {\n${test}\nreturn Response.json({alerts:posts.length,events:result.events.length,sources:stale.sources.length})\n} catch(e) {return new Response(e.stack || String(e), {status:500})}\n}}\n`)\nJS\nexport state=$(mktemp -d)\nwrangler d1 migrations apply reset-radar --local --config smoke.toml --persist-to \"$state\"\npython3 -u <<'PY'\nimport os,subprocess,re,urllib.request,urllib.error,signal\nsignal.alarm(90)\np=subprocess.Popen(['wrangler','dev','--local','--config','smoke.toml','--persist-to',os.environ['state'],'--port','0','--ip','127.0.0.1'],stdout=subprocess.PIPE, stderr=subprocess.STDOUT,text=True,start_new_session=True)\ntry:\n for line in p.stdout:\n  print(line.strip())\n  m=re.search(r'http://(?:localhost|127.0.0.1):(\\d+)',line)\n  if m and 'Ready on' in line:\n   try: print(urllib.request.urlopen('http://127.0.0.1:'+m[1]+'/',timeout=40).read())\n   except urllib.error.HTTPError as e: print(e.read());raise\n   break\n else: raise RuntimeError('wrangler exited')\nfinally:\n if p.poll() is None: os.killpg(p.pid,signal.SIGTERM)\nPY"
+ ]
+}

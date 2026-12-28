@@ -30,6 +30,17 @@ pub fn parse(
     for event in events.iter_mut() {
         event.normalize(source);
     }
+    let mut schedules = std::collections::HashMap::new();
+    for event in events.iter().filter(|e| e.status == Status::Announced) {
+        let time = schedules
+            .entry(event.id.clone())
+            .or_insert(Some(event.effective_at));
+        if *time != Some(event.effective_at) {
+            *time = None;
+            feed.degraded = true;
+        }
+    }
+    events.retain(|e| schedules.get(&e.id) != Some(&None));
     events.sort_by_key(|event| event.effective_at);
     Ok(feed)
 }
@@ -202,16 +213,51 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
     Ok(parsed)
 }
 
-#[derive(Deserialize)]
-enum Rss {
-    #[serde(rename = "rss")]
-    Feed { channel: Channel },
-}
+fn rss_items(body: &str) -> Result<Vec<&str>, &'static str> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event as Xml;
 
-#[derive(Deserialize)]
-struct Channel {
-    #[serde(default)]
-    item: Vec<Item>,
+    enum State {
+        Start,
+        Rss,
+        Channel,
+        AfterChannel,
+        Done,
+    }
+
+    let body = body.trim_start_matches('\u{feff}');
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().expand_empty_elements = true;
+    let mut state = State::Start;
+    let mut items = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        state = match (state, reader.read_event().map_err(|_| "invalid RSS")?) {
+            (State::Start, Xml::Start(tag)) if tag.local_name().as_ref() == "rss" => State::Rss,
+            (State::Rss, Xml::Start(tag)) if tag.local_name().as_ref() == "channel" => {
+                State::Channel
+            }
+            (state @ (State::Rss | State::AfterChannel), Xml::Start(tag))
+                if tag.local_name().as_ref() != "channel" =>
+            {
+                reader.read_to_end(tag.name()).map_err(|_| "invalid RSS")?;
+                state
+            }
+            (State::Channel, Xml::Start(tag)) => {
+                reader.read_to_end(tag.name()).map_err(|_| "invalid RSS")?;
+                if tag.local_name().as_ref() == "item" {
+                    let raw = &body[start..reader.buffer_position() as usize];
+                    items.push(raw);
+                }
+                State::Channel
+            }
+            (State::Channel, Xml::End(_)) => State::AfterChannel,
+            (State::AfterChannel, Xml::End(_)) => State::Done,
+            (State::Done, Xml::Eof) => return Ok(items),
+            (_, Xml::Start(_) | Xml::End(_) | Xml::Eof) => return Err("invalid RSS"),
+            (state, _) => state,
+        };
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -302,9 +348,12 @@ fn headline(text: &str) -> Option<(Kind, Status)> {
 }
 
 fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
-    let Rss::Feed { channel } = quick_xml::de::from_str(body).map_err(|_| "invalid RSS")?;
     let mut parsed = Feed::default();
-    for item in channel.item {
+    for raw in rss_items(body)? {
+        let Ok(item) = quick_xml::de::from_str::<Item>(raw) else {
+            parsed.degraded = true;
+            continue;
+        };
         if item.title.trim().is_empty()
             || item.link.trim().is_empty()
             || item.published.trim().is_empty()

@@ -42,7 +42,7 @@ Each source reports its name, `attempted_at`, `succeeded_at`, `failed_at`, `next
 
 The Worker identifies itself as `ResetRadar/0.1 (+https://github.com/TogetherWeOwn/reset-radar)`. It rejects redirects, limits each response to 512 KiB and 512 events, and aborts after eight seconds. Requests run independently. A failed poll honors `Retry-After` in seconds or HTTP date format.
 
-A successful Codex snapshot replaces the previous forecasts. Withdrawn forecasts remain in history. An outage preserves the last good snapshot. A malformed item marks the source stale without blocking valid siblings. A partial import sets both success and failure times to the poll time.
+A complete Codex snapshot replaces the previous forecasts. Partial snapshots keep earlier forecasts until a complete poll. Conflicting times for one announcement ID mark the feed stale and skip that announcement. Withdrawn forecasts remain in history. An outage preserves the last good snapshot. A malformed item marks the source stale without blocking valid siblings. A partial import sets both success and failure times to the poll time.
 
 Codex events stand on their own when `signal` is null. A signal needs an explicit prediction and effective time. A matching context ID or a button press within an hour can add evidence to a confirmed reset. Context alone creates no event. RSS adapters recognize explicit claims and short event labels. Unfamiliar headlines can be missed. Confirmation describes a feed's claim and does not guarantee a reset for an individual account.
 

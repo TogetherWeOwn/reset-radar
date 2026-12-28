@@ -144,7 +144,7 @@ const advance = async signal => {
 codex.events.push(announcement, {id:"bad", type:"reset", effective_at:"invalid"});
 overrides.set("claude.xml", read("tests/fixtures/claude.xml")
   .replace("news-1", "news-2").replace("12:00:00", "12:10:00")
-  .replace("</channel>", "<item><title>unrelated</title></item></channel>"));
+  .replace("</channel>", "<item><title>X</title><title>Y</title></item><item><description><p>Text</p></description></item></channel>"));
 const partial = await advance(forecast);
 assert.equal((await get("/health")).status, 503);
 assert.equal(posts.length, 6);
@@ -168,5 +168,22 @@ assert.equal(posts.length, 8);
 assert.equal(new Set(posts.map(p => p.id)).size, 8);
 assert.equal(posts.at(-1).effective_at, announcement.effective_at);
 assert.ok(!restored.some(e => e.status === "predicted"));
+const trackerPlan = time => overrides.set("tracker.xml",
+  `<rss><channel><item><title>Codex weekly reset scheduled</title>
+  <link>https://example.org/a</link><guid>a</guid><pubDate>${time}</pubDate></item></channel></rss>`);
+const weekly = {id:"weekly", type:"announcement", scope:"weekly", effective_at:"2026-12-29T12:00:00Z"};
+trackerPlan(weekly.effective_at);
+await advance(null);
+codex.events.push(weekly);
+await advance(null);
+assert.equal(posts.length, 9);
+weekly.effective_at = "2026-12-29T11:55:00Z";
+await advance(null);
+trackerPlan(weekly.effective_at);
+await advance(null);
+const agreed = await advance(null);
+assert.equal(agreed.find(e => e.scope === "weekly" && e.status === "announced").effective_at,
+  weekly.effective_at);
+assert.equal(posts.length, 10);
 db.close();
-console.log("Worker smoke passed. Eight signed alerts, outage recovery, partial feeds, withdrawal and rescheduling.");
+console.log("Worker smoke passed. Ten signed alerts, outage recovery, partial feeds, withdrawal and rescheduling.");

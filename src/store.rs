@@ -81,7 +81,7 @@ pub async fn save(
         }));
     }
     let mut batch = Vec::new();
-    if source == Source::Codex {
+    if source == Source::Codex && !feed.degraded {
         batch.push(Statement {
             sql: "UPDATE reports SET active=0 WHERE source=?1 AND active=1 AND predicted=1
                   AND EXISTS (SELECT 1 FROM sources WHERE name=?1 AND attempted_at=?2)",

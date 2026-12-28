@@ -53,7 +53,11 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     VALUES (NEW.series, NEW.source, NEW.effective_at, NEW.body->>'status'='predicted', COALESCE((
         SELECT id FROM events WHERE topic = NEW.topic
           AND effective_at BETWEEN NEW.effective_at - 600 AND NEW.effective_at + 600
-          AND (source <> NEW.source OR effective_at = NEW.effective_at)
+          AND (effective_at = NEW.effective_at OR (
+              source <> NEW.source AND NOT EXISTS (
+                  SELECT 1 FROM reports WHERE series=NEW.series AND event_id=events.id
+              )
+          ))
           AND EXISTS (SELECT 1 FROM reports WHERE event_id=events.id AND active=1 AND series<>NEW.series)
         ORDER BY abs(effective_at - NEW.effective_at), seq LIMIT 1
     ), NEW.report_id))
@@ -63,6 +67,15 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT OR IGNORE INTO events(id, source, topic, effective_at, body)
     SELECT NEW.report_id, NEW.source, NEW.topic, NEW.effective_at, NEW.body
     WHERE (SELECT event_id FROM reports WHERE series = NEW.series) = NEW.report_id;
+
+    -- A previously approximate match can now support the exact schedule.
+    UPDATE reports SET event_id=NEW.report_id
+    WHERE NEW.body->>'status'='announced' AND active=1 AND effective_at=NEW.effective_at
+      AND event_id IN (
+          SELECT id FROM events WHERE topic=NEW.topic AND effective_at<>NEW.effective_at
+            AND effective_at BETWEEN NEW.effective_at - 600 AND NEW.effective_at + 600
+      )
+      AND EXISTS (SELECT 1 FROM reports WHERE series=NEW.series AND event_id=NEW.report_id);
 
     -- A first import may have won the race to insert this tick's event.
     INSERT OR IGNORE INTO outbox(event_id, due_at)

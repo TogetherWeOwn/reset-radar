@@ -773,3 +773,81 @@ fn broken_forecast_keeps_last_good_prediction() {
         "predicted"
     );
 }
+
+#[test]
+fn invalid_first_rss_response_never_enables_historical_alerts() {
+    let old = CLAUDE.replace("28 Dec", "21 Dec").replace("news-1", "old");
+    let mut failures = Vec::new();
+    for invalid in [
+        format!("Warning: feed generation failed\n{EMPTY_RSS}"),
+        format!("{EMPTY_RSS}\nWarning: feed generation failed"),
+    ] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures {
+            claude: &invalid,
+            ..Default::default()
+        };
+        tick(&db, &feeds, NOW);
+        let status = get(&db, "/health", NOW).0;
+        feeds.claude = &old;
+        tick(&db, &feeds, NOW + 300);
+        assert_eq!(get(&db, "/health", NOW + 300).0, 200);
+        assert_eq!(
+            get(&db, "/v1/events", NOW + 300).1["events"][0]["effective_at"],
+            "2026-12-21T12:00:00Z"
+        );
+        let historical = feeds.posts.borrow().len();
+        feeds.claude = CLAUDE;
+        tick(&db, &feeds, NOW + 600);
+        tick(&db, &feeds, NOW + 900);
+        let posts = feeds.posts.borrow();
+        assert_eq!(posts.len(), historical + 1);
+        assert!(posts.last().unwrap().body.contains("2026-12-28T12:00:00Z"));
+        if (status, historical) != (503, 0) {
+            failures.push((invalid, status, historical));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn rss_document_boundaries_allow_only_xml_miscellany() {
+    let valid = format!(
+        "\u{feff}<?xml version=\"1.0\"?>\n<!-- before --><?feed ok?><!DOCTYPE rss>\t{CLAUDE}\r\n<!-- after --><?feed done?> "
+    );
+    let parse = |s: &str| {
+        feed::parse(
+            Source::Claude,
+            s,
+            OffsetDateTime::from_unix_timestamp(NOW).unwrap(),
+        )
+    };
+    assert_eq!(parse(&valid).unwrap().events.len(), 1);
+    let mut accepted = Vec::new();
+    for token in [
+        "&amp;",
+        "&#32;",
+        "<![CDATA[ ]]>",
+        "\u{a0}",
+        "<extra/>",
+        "<!-- bad -- comment -->",
+    ] {
+        for input in [format!("{token}{EMPTY_RSS}"), format!("{EMPTY_RSS}{token}")] {
+            if parse(&input).is_ok() {
+                accepted.push(input);
+            }
+        }
+    }
+    for input in [
+        format!("{EMPTY_RSS}<!DOCTYPE rss>"),
+        format!("{EMPTY_RSS}<?xml version=\"1.0\"?>"),
+        format!(" <?xml version=\"1.0\"?>{EMPTY_RSS}"),
+        format!("<!DOCTYPE rss><!DOCTYPE rss>{EMPTY_RSS}"),
+        format!("<?xml version=\"1.0\"?><?xml version=\"1.0\"?>{EMPTY_RSS}"),
+    ] {
+        if parse(&input).is_ok() {
+            accepted.push(input);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}

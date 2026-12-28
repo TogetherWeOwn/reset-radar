@@ -91,11 +91,13 @@ globalThis.fetch = async (request, init) => {
     stalled = init.signal;
     return new Response(new ReadableStream());
   }
+  if (warmup && file === "claude.xml") return new Response(firstClaude);
   if (!warmup) return new Response(overrides.get(file) ?? read("tests/fixtures/" + file));
   return new Response(file.endsWith(".json") ? '{"events":[]}' : "<rss><channel/></rss>");
 };
 
-let now = Date.parse("2026-12-28T12:00:00Z");
+let firstClaude = "Warning: feed generation failed\n<rss><channel/></rss>";
+let now = Date.parse("2026-12-28T11:55:00Z");
 globalThis.Date = class extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
@@ -106,12 +108,18 @@ const tick = () => app.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now(
 const get = path => app.fetch(new Request("https://worker.example" + path));
 assert.equal((await get("/health")).status, 503);
 await tick();
+assert.equal((await get("/health")).status, 503);
+assert.equal(posts.length, 0);
+firstClaude = read("tests/fixtures/claude.xml").replace("28 Dec", "21 Dec").replace("news-1", "old");
+now += 300_000;
+await tick();
+assert.equal((await (await get("/v1/events")).json()).events[0].effective_at, "2026-12-21T12:00:00Z");
 assert.equal(posts.length, 0);
 assert.equal((await get("/health")).status, 200);
 warmup = false;
 now += 300_000;
 await Promise.all([tick(), tick()]);
-assert.equal(requests, 8);
+assert.equal(requests, 12);
 assert.equal(posts.length, 4);
 assert.equal(posts.filter(p => p.provider === "codex").length, 1);
 const result = await (await get("/v1/current")).json();

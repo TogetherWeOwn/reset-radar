@@ -1,0 +1,20 @@
+{
+  "signal": null,
+  "events": [{
+    "id": "2137338978378641752",
+    "type": "reset",
+    "scope": "weekly",
+    "url": "https://codex-reset.com/events/2137338978378641752",
+    "announced_at": "2026-12-28T12:01:00Z",
+    "effective_at": "2026-12-28T07:00:00-05:00",
+    "preview": "private text must never leave the adapter",
+    "confidence": "high",
+    "summary": "Codex limits reset"
+  }],
+  "radar_context": [{
+    "id": "2137338978378641753",
+    "text": "I pressed the button",
+    "at": "2026-12-28T12:02:00Z",
+    "url": "https://x.com/i/status/2137338978378641753"
+  }]
+}

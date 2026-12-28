@@ -613,3 +613,60 @@ fn revision_bad_siblings_do_not_hide_valid_alerts() {
     assert_eq!(get(&db, "/health", NOW + 600).0, 200);
     assert_eq!(feeds.posts.borrow().len(), 2);
 }
+
+#[test]
+fn transition_unusable_signal_retires_forecast() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures {
+        codex: r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"2026-12-30T12:00:00Z"}}"#,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    feeds.codex = r#"{"events":[],"signal":{"text":"reset likely soon"}}"#;
+    tick(&db, &feeds, NOW + 300);
+    assert_eq!(get(&db, "/v1/current", NOW + 300).1["events"], json!([]));
+    assert_eq!(get(&db, "/health", NOW + 300).0, 200);
+}
+
+const PLAN_A: &str =
+    r#"{"events":[{"id":"plan","type":"announcement","effective_at":"2026-12-29T22:00:00Z"}]}"#;
+const PLAN_B: &str =
+    r#"{"events":[{"id":"plan","type":"announcement","effective_at":"2026-12-29T18:00:00Z"}]}"#;
+
+#[test]
+fn transition_back_to_previous_time_is_new() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    for (i, body) in [PLAN_A, PLAN_B, PLAN_A, PLAN_A].into_iter().enumerate() {
+        feeds.codex = body;
+        tick(&db, &feeds, NOW + 300 * (i as i64 + 1));
+    }
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 3);
+    assert_ne!(posts[0].id, posts[2].id);
+    assert_eq!(
+        get(&db, "/v1/events", NOW + 1200).1["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn transition_cancels_stale_retry() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.codex = PLAN_A;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 300);
+    feeds.codex = PLAN_B;
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 600);
+    tick(&db, &feeds, NOW + 1200);
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[1].body.contains("18:00:00"));
+}

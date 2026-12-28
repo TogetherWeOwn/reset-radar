@@ -1,0 +1,12 @@
+{
+ "request": "f93237ac576a4cdf",
+ "start_by": 1798427884,
+ "sha": "ece7d12a8d9c63d134c7cfeed0233615a7b59e3e",
+ "limit": 3600,
+ "cwd": ".",
+ "argv": [
+  "bash",
+  "-ec",
+  "set -e\ntmp=$(mktemp -d)\ngit archive HEAD | tar -x -C \"$tmp\"\ncd \"$tmp\"\ncat >> src/runtime/tests.rs <<'RUST'\n#[test]\nfn advisory_repro() {\n let db=Sqlite::new();\n let mut f=Fixtures::default();\n tick(&db,&f,NOW);\n let signal=r#\"{\"events\":[],\"signal\":{\"id\":\"a\",\"type\":\"prediction\",\"effective_at\":\"2026-12-30T12:00:00Z\"}}\"#;\n f.codex=signal;\n tick(&db,&f,NOW+300);\n f.codex=QUIET;\n tick(&db,&f,NOW+600);\n let current=|i|get(&db,\"/v1/current\",NOW+i).1[\"events\"].clone();\n println!(\"withdrawn {:?}\",current(600));\n assert_eq!(current(600)[0][\"status\"],\"predicted\");\n let a=CODEX.replace(\"\\\"reset\\\"\",\"\\\"announcement\\\"\");\n f.codex=&a;\n tick(&db,&f,NOW+900);\n let before=current(900);\n let revised=a.replace(\"07:00:00\",\"11:00:00\");\n f.codex=&revised;\n tick(&db,&f,NOW+1200);\n assert_eq!(current(1200),before);\n println!(\"rescheduled unchanged {:?}\",before);\n let mixed=CLAUDE.replace(\"</channel>\",\"<item><title>unrelated</title></item></channel>\");\n f.claude=&mixed;\n tick(&db,&f,NOW+1500);\n assert_eq!(current(1500),before);\n assert_eq!(get(&db,\"/health\",NOW+1500).0,503);\n f.claude=CLAUDE;\n tick(&db,&f,NOW+1800);\n assert_eq!(current(1800).as_array().unwrap().len(),before.as_array().unwrap().len()+1);\n println!(\"valid entry blocked until malformed sibling removed\");\n}\nRUST\ncargo test --locked advisory_repro -- --nocapture"
+ ]
+}

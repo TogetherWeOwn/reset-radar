@@ -10,7 +10,6 @@ use time::{
 pub struct Feed {
     pub events: Vec<Event>,
     pub degraded: bool,
-    pub replace_predictions: bool,
 }
 
 pub fn parse(
@@ -125,7 +124,6 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
         })
         .take(32)
         .collect();
-    let explicit_prediction = feed.signal.is_some();
     for (raw, is_signal) in feed
         .events
         .into_iter()
@@ -133,7 +131,7 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
         .chain(feed.signal.into_iter().map(|r| (r, true)))
     {
         let Ok(item) = serde_json::from_value::<Report>(raw) else {
-            parsed.degraded = true;
+            parsed.degraded |= !is_signal;
             continue;
         };
         let (kind, default) = match words(&item.category).as_str() {
@@ -179,9 +177,6 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
             parsed.degraded = true;
             continue;
         };
-        if is_signal {
-            parsed.replace_predictions = true;
-        }
         let mut urls: Vec<_> = item.url.into_iter().collect();
         if kind == Kind::Reset && status == Status::Confirmed {
             for (post_id, at, button, url) in &contexts {
@@ -203,11 +198,6 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
             effective_at: time,
             evidence_urls: urls,
         });
-    }
-    if !explicit_prediction {
-        parsed.replace_predictions = true;
-    } else if !parsed.replace_predictions {
-        parsed.degraded = true;
     }
     Ok(parsed)
 }

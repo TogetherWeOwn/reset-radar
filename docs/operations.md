@@ -24,7 +24,7 @@ worker-build --release --no-opt . --locked
 node tests/smoke.mjs
 ```
 
-The smoke test loads the built Worker in Node. It substitutes in-memory SQLite for D1 and fixture responses for network access. Expect four verified alerts across two overlapping runs, unchanged events after four source failures, then three more alerts as the feeds recover with partial data and a revised schedule. The test needs no account or webhook.
+The smoke test loads the built Worker in Node. It substitutes in-memory SQLite for D1 and fixture responses for network access. Expect four verified alerts across two overlapping runs, unchanged events after four source failures, then four more alerts as the feeds recover with partial data and a schedule that changes twice. The test needs no account or webhook.
 
 ## Try Wrangler locally
 

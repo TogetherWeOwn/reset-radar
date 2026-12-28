@@ -70,7 +70,8 @@ pub async fn save(
     for mut event in feed.events {
         let series = event.id.clone();
         if event.status != Status::Confirmed {
-            let revision = json!([series, event.effective_at.unix_timestamp()]);
+            let occurrence = (event.status == Status::Announced).then_some(now);
+            let revision = json!([series, event.effective_at.unix_timestamp(), occurrence]);
             event.id = hex::encode(Sha256::digest(revision.to_string()));
         }
         let urls = std::mem::take(&mut event.evidence_urls);
@@ -80,7 +81,7 @@ pub async fn save(
         }));
     }
     let mut batch = Vec::new();
-    if feed.replace_predictions {
+    if source == Source::Codex {
         batch.push(Statement {
             sql: "UPDATE reports SET active=0 WHERE source=?1 AND active=1 AND predicted=1
                   AND EXISTS (SELECT 1 FROM sources WHERE name=?1 AND attempted_at=?2)",
@@ -185,7 +186,9 @@ pub struct Delivery {
 pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
     let expire = Statement {
         sql: "UPDATE outbox SET outcome='failed'
-              WHERE outcome IS NULL AND due_at<=?1 AND attempts>=?2",
+              WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR NOT EXISTS (
+                 SELECT 1 FROM reports WHERE event_id=outbox.event_id AND active=1
+              ))",
         args: vec![json!(now), json!(MAX_ATTEMPTS)],
     };
     let lease = Statement {

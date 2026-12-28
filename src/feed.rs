@@ -233,10 +233,12 @@ fn index(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
     };
     for (name, provider) in providers {
         let block = &data[name];
-        match block["status"].as_str() {
-            Some("none" | "estimate") => feed.withdrawn.push(provider),
-            Some("overdue") => {}
-            Some("announced") if let Some((effective_at, post)) = promise(block) => {
+        match (block["status"].as_str(), block.get("next")) {
+            (Some("none" | "estimate"), _) | (Some("announced"), Some(Value::Null)) => {
+                feed.withdrawn.push(provider);
+            }
+            (Some("overdue"), _) => {}
+            (Some("announced"), _) if let Some((effective_at, post)) = promise(block) => {
                 feed.events.push(Event {
                     id: name.into(),
                     provider,
@@ -492,6 +494,10 @@ mod tests {
             });
             parse(Source::Index, &body.to_string(), OffsetDateTime::UNIX_EPOCH).unwrap()
         };
+        let untimed = parse_promise(None, post);
+        assert!(!untimed.degraded);
+        assert!(untimed.events.is_empty());
+        assert_eq!(untimed.withdrawn, [Provider::Codex, Provider::Antigravity]);
         let good = parse_promise(Some(next), post);
         assert!(!good.degraded);
         assert_eq!(good.events.len(), 1);
@@ -499,8 +505,10 @@ mod tests {
             good.events[0].effective_at.format(&Rfc3339).unwrap(),
             "2026-12-29T00:00:00Z"
         );
+        let unknown = r#"{"codex":{"status":"announced"},"claude":{"status":"none"},"antigravity":{"status":"none"}}"#;
         for bad in [
-            parse_promise(None, post),
+            parse(Source::Index, unknown, OffsetDateTime::UNIX_EPOCH).unwrap(),
+            parse_promise(Some(""), post),
             parse_promise(Some("2026-12-29T00:00:00"), post),
             parse_promise(Some("2026-12-29X00:00:00Z"), post),
             parse_promise(Some("Tue, 29 Dec 2026 00:00:00 GMT"), post),
@@ -510,6 +518,7 @@ mod tests {
         ] {
             assert!(bad.degraded);
             assert!(bad.events.is_empty());
+            assert!(!bad.withdrawn.contains(&Provider::Codex));
         }
     }
 

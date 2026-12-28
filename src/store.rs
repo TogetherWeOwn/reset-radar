@@ -158,8 +158,8 @@ pub async fn freshness(db: &impl Database, now: i64) -> Result<Vec<Freshness>> {
         args: vec![],
     }]).await?;
     for row in &mut rows {
-        // A non-aligned interval can fall between two five-minute cron ticks.
-        let timeout = 900.max(row.check_again_after.unwrap_or_default() + 300);
+        // The interval can end between two five-minute cron ticks, and a tick can come late.
+        let timeout = 900.max(row.check_again_after.unwrap_or_default() + 600);
         row.stale = row
             .succeeded_at
             .is_none_or(|last| now - last >= timeout || row.failed_at.is_some_and(|t| t >= last));

@@ -31,7 +31,7 @@ An event has these fields.
 
 To find a promised reset in `/v1/current`, select your provider and look for `kind` equal to `reset`, `status` equal to `announced`, and an `effective_at` still in the future. Check `evidence_urls` for the team's post.
 
-Each source reports its name, `attempted_at`, `succeeded_at`, `failed_at`, `next_poll`, and `stale`. Times are Unix seconds. Null means no attempt, success, or failure yet. A source is stale before its first success, after a failed poll, or after 15 minutes without success. For `index`, the timeout extends to five minutes after the scheduled poll if that is later. Event endpoints keep serving the last good data during a feed outage.
+Each source reports its name, `attempted_at`, `succeeded_at`, `failed_at`, `next_poll`, and `stale`. Times are Unix seconds. Null means no attempt, success, or failure yet. A source is stale before its first success, after a failed poll, or after 15 minutes without success. For `index`, the timeout extends to ten minutes after the scheduled poll if that is later. Event endpoints keep serving the last good data during a feed outage.
 
 ## Sources and event identity
 
@@ -43,7 +43,7 @@ Each source reports its name, `attempted_at`, `succeeded_at`, `failed_at`, `next
 | `musecode` | https://musecode-resets.com/rss/resets.xml |
 | `index` | https://theresetcompany.ai/api/v1/resets.json |
 
-[Data from The Reset Index](https://theresetcompany.ai). The Worker checks this feed every 5 to 60 minutes and counts a 304 as a successful poll. It imports only promised resets with an explicit time and an HTTPS post for Codex, Claude, and Antigravity. A revised time replaces the previous promise. An overdue promise stays active. An estimate or no promise withdraws the Index report but keeps its history.
+[Data from The Reset Index](https://theresetcompany.ai). The Worker checks this feed every 5 to 60 minutes and counts a 304 as a successful poll. It imports only promised resets with an explicit time and an HTTPS post for Codex, Claude, and Antigravity. A revised time replaces the previous promise. An overdue promise stays active. An estimate, no promise, or an announcement without a time withdraws the Index report but keeps its history.
 
 The Worker identifies itself as `ResetRadar/0.1 (+https://github.com/TogetherWeOwn/reset-radar)`. It rejects redirects, limits each response to 512 KiB and 512 events, and aborts after eight seconds. Requests run independently. A failed poll honors `Retry-After` in seconds or HTTP date format.
 

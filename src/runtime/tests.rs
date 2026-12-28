@@ -955,6 +955,21 @@ fn index_overdue_keeps_a_promise_until_none_or_estimate() {
 }
 
 #[test]
+fn index_promise_ends_when_the_team_takes_its_time_back() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    let promised = index_tick(&db, &list, NOW);
+    assert_eq!(promised.as_array().unwrap().len(), 1);
+    list["codex"]["next"] = json!(null);
+    assert_eq!(index_tick(&db, &list, NOW + 300), json!([]));
+    assert_eq!(get(&db, "/v1/events", NOW + 300).1["events"], promised);
+    assert_eq!(get(&db, "/health", NOW + 300).0, 200);
+    let renewed = index_tick(&db, &index_promise(), NOW + 600);
+    assert_eq!(renewed[0]["effective_at"], promised[0]["effective_at"]);
+    assert_ne!(renewed[0]["id"], promised[0]["id"]);
+}
+
+#[test]
 fn index_broken_block_preserves_only_that_providers_promise() {
     let db = Sqlite::new();
     let mut list = index_promise();
@@ -1088,7 +1103,7 @@ fn index_health_stays_fresh_for_a_day_then_detects_a_missed_poll() {
         feeds.index = "unchanged";
     }
     assert_eq!(feeds.index_tags.borrow().len(), 25);
-    let missed = NOW + 86400 + 3900;
+    let missed = NOW + 86400 + 4200;
     for source in Source::ALL {
         if source != Source::Index {
             block_on(poll(&db, &feeds, source, missed, false)).unwrap();
@@ -1098,6 +1113,28 @@ fn index_health_stays_fresh_for_a_day_then_detects_a_missed_poll() {
     assert_eq!(status, 503);
     for source in health["sources"].as_array().unwrap() {
         assert_eq!(source["stale"], source["name"] == "index");
+    }
+}
+
+#[test]
+fn index_health_stays_fresh_when_ticks_come_unevenly() {
+    for interval in [300, 900, 1000, 3600] {
+        let db = Sqlite::new();
+        let mut list = index_promise();
+        list["check_again_after"] = json!(interval);
+        let body = list.to_string();
+        let feeds = Fixtures {
+            index: &body,
+            ..Default::default()
+        };
+        for step in 0..100 {
+            let now = NOW + step * 300 + step * 37 % 60;
+            if step > 0 {
+                let status = get(&db, "/health", now - 1).0;
+                assert_eq!(status, 200, "interval {interval}, step {step}");
+            }
+            tick(&db, &feeds, now);
+        }
     }
 }
 

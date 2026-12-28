@@ -6,25 +6,33 @@ use time::{
     format_description::well_known::{Rfc2822, Rfc3339},
 };
 
+#[derive(Default)]
+pub struct Feed {
+    pub events: Vec<Event>,
+    pub degraded: bool,
+    pub replace_predictions: bool,
+}
+
 pub fn parse(
     source: Source,
     body: &str,
     observed_at: OffsetDateTime,
-) -> Result<Vec<Event>, &'static str> {
+) -> Result<Feed, &'static str> {
     let now = observed_at.to_offset(UtcOffset::UTC);
-    let mut events = match source {
+    let mut feed = match source {
         Source::Codex => codex(body, now),
         Source::Tracker | Source::Claude | Source::Musecode => rss(source, body, now),
     }?;
+    let events = &mut feed.events;
     if events.len() > 512 {
         return Err("too many reports in a poll");
     }
     events.retain(|e| e.status != Status::Confirmed || e.effective_at <= now);
-    for event in &mut events {
+    for event in events.iter_mut() {
         event.normalize(source);
     }
     events.sort_by_key(|event| event.effective_at);
-    Ok(events)
+    Ok(feed)
 }
 
 fn utc(value: &str) -> Result<OffsetDateTime, &'static str> {
@@ -63,7 +71,7 @@ fn scope(text: &str) -> Scope {
 
 #[derive(Deserialize)]
 struct CodexFeed {
-    events: Vec<Report>,
+    events: Vec<Value>,
     signal: Option<Value>,
     #[serde(default)]
     radar_context: Vec<Value>,
@@ -99,9 +107,9 @@ fn external_id(id: Value) -> Option<String> {
     }
 }
 
-fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
+fn codex(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
     let feed: CodexFeed = serde_json::from_str(body).map_err(|_| "invalid Codex feed")?;
-    let mut events = Vec::new();
+    let mut parsed = Feed::default();
     let contexts: Vec<_> = feed
         .radar_context
         .into_iter()
@@ -117,15 +125,17 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
         })
         .take(32)
         .collect();
-    let signal = feed
-        .signal
-        .and_then(|s| serde_json::from_value::<Report>(s).ok());
-    for (item, is_signal) in feed
+    let explicit_prediction = feed.signal.is_some();
+    for (raw, is_signal) in feed
         .events
         .into_iter()
         .map(|r| (r, false))
-        .chain(signal.map(|r| (r, true)))
+        .chain(feed.signal.into_iter().map(|r| (r, true)))
     {
+        let Ok(item) = serde_json::from_value::<Report>(raw) else {
+            parsed.degraded = true;
+            continue;
+        };
         let (kind, default) = match words(&item.category).as_str() {
             "reset" | "reset confirmed" | "confirmed reset" | "usage reset" | "limit reset"
             | "rate limit reset" => (Kind::Reset, Status::Confirmed),
@@ -161,18 +171,17 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
         {
             continue;
         }
-        let Some(at) = item.effective_at.or(item.announced_at) else {
-            if is_signal {
-                continue;
-            }
-            return Err("missing event time");
+        let time = item
+            .effective_at
+            .or(item.announced_at)
+            .and_then(|at| utc(&at).ok());
+        let (Some(time), Some(id)) = (time, external_id(item.id)) else {
+            parsed.degraded = true;
+            continue;
         };
-        let (Ok(time), Some(id)) = (utc(&at), external_id(item.id)) else {
-            if is_signal {
-                continue;
-            }
-            return Err("invalid Codex event");
-        };
+        if is_signal {
+            parsed.replace_predictions = true;
+        }
         let mut urls: Vec<_> = item.url.into_iter().collect();
         if kind == Kind::Reset && status == Status::Confirmed {
             for (post_id, at, button, url) in &contexts {
@@ -184,7 +193,7 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
                 }
             }
         }
-        events.push(Event {
+        parsed.events.push(Event {
             id,
             provider: Provider::Codex,
             scope: scope(&words(&item.scope.unwrap_or_default())),
@@ -195,7 +204,12 @@ fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
             evidence_urls: urls,
         });
     }
-    Ok(events)
+    if !explicit_prediction {
+        parsed.replace_predictions = true;
+    } else if !parsed.replace_predictions {
+        parsed.degraded = true;
+    }
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]
@@ -210,7 +224,8 @@ struct Channel {
     item: Vec<Item>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Item {
     title: String,
     link: String,
@@ -296,10 +311,17 @@ fn headline(text: &str) -> Option<(Kind, Status)> {
     Some((kind, status))
 }
 
-fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
+fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
     let Rss::Feed { channel } = quick_xml::de::from_str(body).map_err(|_| "invalid RSS")?;
-    let mut events = Vec::new();
+    let mut parsed = Feed::default();
     for item in channel.item {
+        if item.title.trim().is_empty()
+            || item.link.trim().is_empty()
+            || item.published.trim().is_empty()
+        {
+            parsed.degraded = true;
+            continue;
+        }
         if item.title.contains('?') || item.title.len() > 1024 {
             continue;
         }
@@ -318,11 +340,11 @@ fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'
             .guid
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| item.link.clone());
-        if id.trim().is_empty() {
-            return Err("missing item ID");
-        }
-        let effective_at = utc(&item.published)?;
-        events.push(Event {
+        let Ok(effective_at) = utc(&item.published) else {
+            parsed.degraded = true;
+            continue;
+        };
+        parsed.events.push(Event {
             id,
             provider,
             scope: scope(&title),
@@ -333,5 +355,5 @@ fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'
             evidence_urls: vec![item.link],
         });
     }
-    Ok(events)
+    Ok(parsed)
 }

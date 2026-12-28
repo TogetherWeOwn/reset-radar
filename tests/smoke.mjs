@@ -60,6 +60,7 @@ const fixtures = new Map([
 const env = { DB: new D1Database(), WEBHOOK_URL: "https://receiver.example/hook", WEBHOOK_SECRET: "test" };
 const posts = [];
 let warmup = true;
+const overrides = new Map();
 let outage = false;
 let stalled;
 let requests = 0;
@@ -90,7 +91,7 @@ globalThis.fetch = async (request, init) => {
     stalled = init.signal;
     return new Response(new ReadableStream());
   }
-  if (!warmup) return new Response(read("tests/fixtures/" + file));
+  if (!warmup) return new Response(overrides.get(file) ?? read("tests/fixtures/" + file));
   return new Response(file.endsWith(".json") ? '{"events":[]}' : "<rss><channel/></rss>");
 };
 
@@ -130,5 +131,35 @@ const stale = await (await get("/v1/current")).json();
 assert.ok(stale.sources.every(s => s.stale));
 assert.deepEqual(stale.events, result.events);
 assert.equal(posts.length, 4);
+outage = false;
+const codex = JSON.parse(read("tests/fixtures/codex.json"));
+const forecast = {id:"next", type:"prediction", effective_at:"2026-12-30T12:00:00Z"};
+const announcement = {id:"plan", type:"announcement", effective_at:"2026-12-29T22:00:00Z"};
+const advance = async signal => {
+  overrides.set("codex.json", JSON.stringify({...codex, signal}));
+  now += 300_000;
+  await tick();
+  return (await (await get("/v1/current")).json()).events;
+};
+codex.events.push(announcement, {id:"bad", type:"reset", effective_at:"invalid"});
+overrides.set("claude.xml", read("tests/fixtures/claude.xml")
+  .replace("news-1", "news-2").replace("12:00:00", "12:10:00")
+  .replace("</channel>", "<item><title>unrelated</title></item></channel>"));
+const partial = await advance(forecast);
+assert.equal((await get("/health")).status, 503);
+assert.equal(posts.length, 6);
+assert.ok(partial.some(e => e.status === "predicted"));
+codex.events.pop();
+overrides.clear();
+announcement.effective_at = "2026-12-29T18:00:00Z";
+const updated = await advance(null);
+assert.equal((await get("/health")).status, 200);
+assert.ok(!updated.some(e => e.status === "predicted"));
+assert.equal(updated.find(e => e.provider === "codex" && e.status === "announced").effective_at,
+  announcement.effective_at);
+await advance(null);
+assert.equal(posts.length, 7);
+assert.equal(new Set(posts.map(p => p.id)).size, 7);
+assert.ok((await (await get("/v1/events")).json()).events.some(e => e.status === "predicted"));
 db.close();
-console.log("Worker smoke passed. Four verified alerts, one Codex reset, and last good data after four failures.");
+console.log("Worker smoke passed. Seven signed alerts, outage recovery, partial feeds, withdrawal and rescheduling.");

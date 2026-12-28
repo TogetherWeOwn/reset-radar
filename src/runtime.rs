@@ -121,9 +121,9 @@ async fn poll(
     let response = http.send(Outbound::Feed(source)).await;
     if let Ok(reply) = &response
         && reply.status == 200
-        && let Ok(events) = feed::parse(source, &reply.body, observed)
+        && let Ok(feed) = feed::parse(source, &reply.body, observed)
     {
-        if let Err(error) = store::save(db, source, now, events, notify).await {
+        if let Err(error) = store::save(db, source, now, feed, notify).await {
             store::failed(db, source, now, now).await?;
             return Err(error);
         }

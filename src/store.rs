@@ -1,6 +1,7 @@
-use crate::{Event, Source};
+use crate::{Event, Source, Status, feed::Feed};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use worker::{D1Database, Result, serde_wasm_bindgen};
 
 #[derive(Serialize)]
@@ -62,21 +63,34 @@ pub async fn save(
     db: &impl Database,
     source: Source,
     now: i64,
-    events: Vec<Event>,
+    feed: Feed,
     notify: bool,
 ) -> Result<()> {
     let mut reports = Vec::new();
-    for mut event in events {
+    for mut event in feed.events {
+        let series = event.id.clone();
+        if event.status != Status::Confirmed {
+            let revision = json!([series, event.effective_at.unix_timestamp()]);
+            event.id = hex::encode(Sha256::digest(revision.to_string()));
+        }
         let urls = std::mem::take(&mut event.evidence_urls);
         reports.push(json!({
             "topic": event.topic(), "time": event.effective_at.unix_timestamp(),
-            "body": event, "urls": urls
+            "series": series, "body": event, "urls": urls
         }));
     }
-    let import = Statement {
-        sql: "INSERT INTO incoming(source, topic, effective_at, body, report_id, urls, notify, now)
+    let mut batch = Vec::new();
+    if feed.replace_predictions {
+        batch.push(Statement {
+            sql: "UPDATE reports SET active=0 WHERE source=?1 AND active=1 AND predicted=1
+                  AND EXISTS (SELECT 1 FROM sources WHERE name=?1 AND attempted_at=?2)",
+            args: vec![json!(source), json!(now)],
+        });
+    }
+    batch.push(Statement {
+        sql: "INSERT INTO incoming(source, topic, effective_at, body, report_id, series, urls, notify, now)
               SELECT name, value->>'topic', value->>'time', value->'body', value->>'$.body.id',
-                     value->'urls', ?4 AND succeeded_at IS NOT NULL, ?2
+                     value->>'series', value->'urls', ?4 AND succeeded_at IS NOT NULL, ?2
               FROM sources, json_each(?3)
               WHERE name=?1 AND attempted_at=?2",
         args: vec![
@@ -85,12 +99,13 @@ pub async fn save(
             json!(serde_json::to_string(&reports)?),
             json!(i32::from(notify)),
         ],
-    };
-    let success = Statement {
-        sql: "UPDATE sources SET succeeded_at=?2 WHERE name=?1 AND attempted_at=?2",
-        args: vec![json!(source), json!(now)],
-    };
-    db.batch::<Value>(&[import, success]).await?;
+    });
+    batch.push(Statement {
+        sql: "UPDATE sources SET succeeded_at=?2, failed_at=CASE WHEN ?3 THEN ?2 ELSE failed_at END
+              WHERE name=?1 AND attempted_at=?2",
+        args: vec![json!(source), json!(now), json!(i32::from(feed.degraded))],
+    });
+    db.batch::<Value>(&batch).await?;
     Ok(())
 }
 
@@ -113,7 +128,7 @@ pub async fn freshness(db: &impl Database, now: i64) -> Result<Vec<Freshness>> {
     for row in &mut rows {
         row.stale = row
             .succeeded_at
-            .is_none_or(|last| now - last >= 900 || row.failed_at.is_some_and(|t| t > last));
+            .is_none_or(|last| now - last >= 900 || row.failed_at.is_some_and(|t| t >= last));
     }
     Ok(rows)
 }
@@ -140,6 +155,7 @@ pub async fn page(db: &impl Database, current: bool, cursor: i64, limit: usize) 
                   SELECT seq, row_number() OVER (
                     PARTITION BY topic ORDER BY effective_at DESC, seq DESC
                   ) AS rank FROM events
+                  WHERE EXISTS (SELECT 1 FROM reports WHERE event_id=events.id AND active=1)
                 ) WHERE rank=1
               )) ORDER BY seq DESC LIMIT ?3",
             args: vec![json!(cursor), json!(i32::from(current)), json!(limit + 1)],

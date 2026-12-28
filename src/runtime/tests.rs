@@ -398,13 +398,23 @@ fn speculative_posts_do_not_generate_forecasts_or_confirmations() {
         "Button was pressed",
     ] {
         let xml = CLAUDE.replace("Claude Code bonus usage announced", title);
-        assert!(feed::parse(Source::Claude, &xml, time).unwrap().is_empty());
+        assert!(
+            feed::parse(Source::Claude, &xml, time)
+                .unwrap()
+                .events
+                .is_empty()
+        );
     }
     let body = r#"{"events":[],"signal":{"text":"reset likely soon"}}"#;
-    assert!(feed::parse(Source::Codex, body, time).unwrap().is_empty());
+    assert!(
+        feed::parse(Source::Codex, body, time)
+            .unwrap()
+            .events
+            .is_empty()
+    );
     let body = r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"2026-12-30T00:00:00Z"}}"#;
     assert_eq!(
-        feed::parse(Source::Codex, body, time).unwrap()[0].status,
+        feed::parse(Source::Codex, body, time).unwrap().events[0].status,
         crate::Status::Predicted
     );
     assert!(feed::parse(Source::Tracker, "<html><channel/></html>", time).is_err());
@@ -412,7 +422,7 @@ fn speculative_posts_do_not_generate_forecasts_or_confirmations() {
         "Claude Code bonus usage announced",
         "Claude weekly reset - Dec 28, 2026",
     );
-    let events = feed::parse(Source::Claude, &dated, time).unwrap();
+    let events = feed::parse(Source::Claude, &dated, time).unwrap().events;
     assert_eq!(events[0].status, crate::Status::Confirmed);
     assert_eq!(events[0].scope, crate::Scope::Weekly);
 }
@@ -459,7 +469,7 @@ fn a_delayed_poll_cannot_overwrite_a_newer_result() {
         store::failed(&db, Source::Codex, NOW - 300, NOW + 3600)
             .await
             .unwrap();
-        store::save(&db, Source::Codex, NOW - 300, Vec::new(), true)
+        store::save(&db, Source::Codex, NOW - 300, feed::Feed::default(), true)
             .await
             .unwrap();
     });

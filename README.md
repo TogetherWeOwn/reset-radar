@@ -10,7 +10,7 @@ All endpoints take GET requests. Reads use D1 and never trigger a poll.
 
 | Path | Response |
 | --- | --- |
-| `/v1/current` | Latest event by effective time for each provider, scope, kind, and status |
+| `/v1/current` | Latest active event by effective time for each provider, scope, kind, and status |
 | `/v1/events` | All distinct events, newest import first |
 | `/health` or `/v1/health` | `healthy` and `sources`. Returns 503 when any source is stale |
 
@@ -42,9 +42,11 @@ Each source reports its name, `attempted_at`, `succeeded_at`, `failed_at`, `next
 
 The Worker identifies itself as `ResetRadar/0.1 (+https://github.com/TogetherWeOwn/reset-radar)`. It rejects redirects, limits each response to 512 KiB and 512 events, and aborts after eight seconds. Requests run independently. A failed poll honors `Retry-After` in seconds or HTTP date format.
 
+A successful Codex snapshot replaces the previous forecasts. Withdrawn forecasts remain in history. An outage preserves the last good snapshot. A malformed item marks the source stale without blocking valid siblings. A partial import sets both success and failure times to the poll time.
+
 Codex events stand on their own when `signal` is null. A signal needs an explicit prediction and effective time. A matching context ID or a button press within an hour can add evidence to a confirmed reset. Context alone creates no event. RSS adapters recognize explicit claims and short event labels. Unfamiliar headlines can be missed. Confirmation describes a feed's claim and does not guarantee a reset for an individual account.
 
-The Worker hashes the source, upstream ID, provider, scope, kind, and status. RSS uses the GUID or link. D1 maps repeat reports to their first event and adds new evidence links. Reports with matching provider, scope, kind, and status merge when their effective times match. Across sources, the nearest match within ten minutes also qualifies. This can combine distinct changes close together or miss a delayed report. A status change gets its own history entry. D1 stores no post text, descriptions, or feed archives.
+The Worker hashes the source, upstream ID, provider, scope, kind, and status. RSS uses the GUID or link. Forecast and announcement IDs also include the scheduled time. An edited time supersedes that report in current results and creates a history entry. Confirmations keep their ID across timestamp corrections. D1 maps repeat reports to their first event and adds new evidence links. Reports with matching provider, scope, kind, and status merge when their effective times match. Across sources, the nearest match within ten minutes also qualifies. This can combine distinct changes close together or miss a delayed report. A status change gets its own history entry. D1 stores no post text, descriptions, or feed archives.
 
 New first-party adapters can add a fixed source to `src/lib.rs`, seed its row in a migration, and return the same `Event` from `src/feed.rs`.
 

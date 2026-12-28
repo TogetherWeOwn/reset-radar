@@ -225,9 +225,14 @@ fn rss_items(body: &str) -> Result<Vec<&str>, &'static str> {
         Done,
     }
 
-    let body = body.trim_start_matches('\u{feff}');
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    if body.starts_with('\u{feff}') {
+        return Err("invalid RSS");
+    }
     let mut reader = Reader::from_str(body);
     reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
+    let mut seen_doctype = false;
     let mut state = State::Start;
     let mut items = Vec::new();
     loop {
@@ -254,7 +259,22 @@ fn rss_items(body: &str) -> Result<Vec<&str>, &'static str> {
             (State::Channel, Xml::End(_)) => State::AfterChannel,
             (State::AfterChannel, Xml::End(_)) => State::Done,
             (State::Done, Xml::Eof) => return Ok(items),
-            (_, Xml::Start(_) | Xml::End(_) | Xml::Eof) => return Err("invalid RSS"),
+            (State::Start, Xml::Decl(decl)) if start == 0 && decl.version().is_ok() => State::Start,
+            (State::Start, Xml::DocType(_)) if !seen_doctype => {
+                seen_doctype = true;
+                State::Start
+            }
+            (state, Xml::Comment(_)) => state,
+            (state, Xml::PI(pi))
+                if !pi.target().is_empty() && !pi.target().eq_ignore_ascii_case("xml") =>
+            {
+                state
+            }
+            (state, Xml::Text(text)) if text.bytes().all(quick_xml::utils::is_whitespace) => state,
+            (State::Start | State::Done, _)
+            | (_, Xml::Start(_) | Xml::End(_) | Xml::Eof | Xml::Decl(_) | Xml::DocType(_)) => {
+                return Err("invalid RSS");
+            }
             (state, _) => state,
         };
     }

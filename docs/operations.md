@@ -24,18 +24,20 @@ worker-build --release --no-opt . --locked
 node tests/smoke.mjs
 ```
 
-The smoke test loads the built Worker in Node. It substitutes in-memory SQLite for D1 and fixture responses for network access. A warning before the RSS document keeps health at 503. The first valid import stores a week-old item silently. Expect ten signed alerts in total. Two overlapping runs deliver four. Four source failures leave the events unchanged. Recovery with partial data and two schedule edits adds four more. The final two announce a weekly reset and its revised time as Tracker and Codex agree. The test needs no account or webhook.
+The smoke test loads the built Worker in Node. It substitutes in-memory SQLite for D1 and fixture responses for network access. A warning before the RSS document keeps health at 503. The first valid import stores a week-old item silently. Expect ten signed alerts in total. Two overlapping runs deliver four. Five source failures leave the events unchanged. Recovery with partial data and two schedule edits adds four more. The final two announce a weekly reset and its revised time as Tracker and Codex agree. The test needs no account or webhook.
 
 ## Try Wrangler locally
 
 Install Wrangler 4. Leave the placeholder database ID in `wrangler.toml` for local use. Keep both webhook secrets unset to avoid sending alerts.
+
+Apply both migrations in order, `migrations/0001_radar.sql` then `migrations/0002_index.sql`. Wrangler skips migrations it has already applied. The second migration adds the `index` source and stores its ETag and polling interval.
 
 ```sh
 npx wrangler d1 migrations apply reset-radar --local
 npx wrangler dev --local --test-scheduled
 ```
 
-Use a second terminal. The scheduled endpoint makes real requests to the four public feeds.
+Use a second terminal. The scheduled endpoint makes real requests to the five public feeds.
 
 ```sh
 curl -i http://localhost:8787/health
@@ -51,7 +53,7 @@ A fresh database starts with 503 health. Expect 200 after all feeds succeed. Ins
 
 1. Create a D1 database named `reset-radar` or select an existing one. Replace the placeholder `database_id` in `wrangler.toml` with its ID. Keep the binding named `DB`.
 2. Before changing an existing database, record its D1 Time Travel bookmark and the current Worker version.
-3. For an authorized remote setup, run `npx wrangler d1 migrations apply reset-radar --remote`. Check the target database before confirming.
+3. For an authorized remote setup, run `npx wrangler d1 migrations apply reset-radar --remote`. Check the target database before confirming. Verify both migrations are applied before starting the new Worker. Older versions cannot read the `index` source row, so coordinate the migration with deployment.
 4. To enable alerts, configure `WEBHOOK_URL` and `WEBHOOK_SECRET` as encrypted Worker secrets. Use one HTTPS destination without embedded credentials and a random signing secret shared with its receiver. Keep secret values out of Wrangler configuration and version control.
 5. Check the [receiver contract](../README.md#webhook-contract) before enabling the five-minute trigger. There is no public registration route.
 

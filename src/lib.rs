@@ -16,10 +16,17 @@ enum Source {
     Tracker,
     Claude,
     Musecode,
+    Index,
 }
 
 impl Source {
-    const ALL: [Self; 4] = [Self::Codex, Self::Tracker, Self::Claude, Self::Musecode];
+    const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Tracker,
+        Self::Claude,
+        Self::Musecode,
+        Self::Index,
+    ];
 
     fn url(self) -> &'static str {
         match self {
@@ -27,6 +34,7 @@ impl Source {
             Self::Tracker => "https://reset-tracker.com/feed.xml",
             Self::Claude => "https://www.clauderesets.com/feed.xml",
             Self::Musecode => "https://musecode-resets.com/rss/resets.xml",
+            Self::Index => "https://theresetcompany.ai/api/v1/resets.json",
         }
     }
 }

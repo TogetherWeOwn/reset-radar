@@ -24,6 +24,7 @@ globalThis.addEventListener = () => {};
 
 const db = new DatabaseSync(":memory:");
 db.exec(read("migrations/0001_radar.sql"));
+db.exec(read("migrations/0002_index.sql"));
 class D1Database {
   prepare(sql) {
     const statement = db.prepare(sql);
@@ -56,6 +57,7 @@ const fixtures = new Map([
   ["https://reset-tracker.com/feed.xml", "tracker.xml"],
   ["https://www.clauderesets.com/feed.xml", "claude.xml"],
   ["https://musecode-resets.com/rss/resets.xml", "musecode.xml"],
+  ["https://theresetcompany.ai/api/v1/resets.json", "index.json"],
 ]);
 const env = { DB: new D1Database(), WEBHOOK_URL: "https://receiver.example/hook", WEBHOOK_SECRET: "test" };
 const posts = [];
@@ -64,6 +66,7 @@ const overrides = new Map();
 let outage = false;
 let stalled;
 let requests = 0;
+const indexTags = [];
 globalThis.fetch = async (request, init) => {
   assert.equal(request.redirect, "manual");
   assert.ok(init.signal instanceof AbortSignal);
@@ -82,6 +85,13 @@ globalThis.fetch = async (request, init) => {
   requests++;
   const file = fixtures.get(request.url);
   assert.ok(file);
+  if (file === "index.json") {
+    const tag = request.headers.get("If-None-Match");
+    indexTags.push(tag);
+    if (outage) return new Response(null, {status: 503});
+    if (tag === '"index-1"') return new Response(null, {status: 304});
+    return new Response(read("tests/fixtures/index.json"), {headers: {ETag: '"index-1"'}});
+  }
   if (outage) {
     if (file === "codex.json") return new Response('{"events":');
     if (file === "tracker.xml") return Response.redirect("https://elsewhere.example/");
@@ -119,12 +129,13 @@ assert.equal((await get("/health")).status, 200);
 warmup = false;
 now += 300_000;
 await Promise.all([tick(), tick()]);
-assert.equal(requests, 12);
+assert.equal(requests, 15);
+assert.deepEqual(indexTags, [null, '"index-1"', '"index-1"']);
 assert.equal(posts.length, 4);
 assert.equal(posts.filter(p => p.provider === "codex").length, 1);
 const result = await (await get("/v1/current")).json();
 assert.equal(result.events.length, 4);
-assert.equal(result.sources.length, 4);
+assert.equal(result.sources.length, 5);
 const page = await (await get("/v1/events?limit=1")).json();
 assert.equal(page.events.length, 1);
 assert.ok(page.next_cursor);
@@ -154,6 +165,7 @@ overrides.set("claude.xml", read("tests/fixtures/claude.xml")
   .replace("news-1", "news-2").replace("12:00:00", "12:10:00")
   .replace("</channel>", "<item><title>X</title><title>Y</title></item><item><description><p>Text</p></description></item></channel>"));
 const partial = await advance(forecast);
+assert.equal(indexTags.at(-1), null);
 assert.equal((await get("/health")).status, 503);
 assert.equal(posts.length, 6);
 assert.ok(partial.some(e => e.status === "predicted"));

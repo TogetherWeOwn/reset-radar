@@ -1,0 +1,209 @@
+use crate::{Event, Source};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use worker::{D1Database, Result, serde_wasm_bindgen};
+
+#[derive(Serialize)]
+pub struct Statement {
+    sql: &'static str,
+    args: Vec<Value>,
+}
+
+// A batch commits atomically. Only its last statement returns rows.
+pub trait Database {
+    async fn batch<T: DeserializeOwned>(&self, statements: &[Statement]) -> Result<Vec<T>>;
+}
+
+impl Database for D1Database {
+    async fn batch<T: DeserializeOwned>(&self, statements: &[Statement]) -> Result<Vec<T>> {
+        let mut prepared = Vec::new();
+        for statement in statements {
+            let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+            let args = statement
+                .args
+                .iter()
+                .map(|value| value.serialize(&serializer))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let sql = self.prepare(statement.sql);
+            prepared.push(if args.is_empty() {
+                sql
+            } else {
+                sql.bind(&args)?
+            });
+        }
+        let results = self.batch(prepared).await?;
+        if results.iter().any(|r| !r.success()) {
+            return Err("D1 batch failed".into());
+        }
+        results.last().ok_or("missing D1 result")?.results()
+    }
+}
+
+pub async fn start_poll(db: &impl Database, source: Source, now: i64) -> Result<bool> {
+    let claim = Statement {
+        sql: "UPDATE sources SET attempted_at=?2, next_poll=(CAST(?2 AS INTEGER)/300+1)*300
+              WHERE name=?1 AND next_poll<=?2 RETURNING name",
+        args: vec![json!(source), json!(now)],
+    };
+    Ok(!db.batch::<Value>(&[claim]).await?.is_empty())
+}
+
+pub async fn failed(db: &impl Database, source: Source, now: i64, retry_at: i64) -> Result<()> {
+    db.batch::<Value>(&[Statement {
+        sql: "UPDATE sources SET failed_at=?2, next_poll=max(next_poll, ?3)
+              WHERE name=?1 AND attempted_at=?2",
+        args: vec![json!(source), json!(now), json!(retry_at)],
+    }])
+    .await?;
+    Ok(())
+}
+
+pub async fn save(
+    db: &impl Database,
+    source: Source,
+    now: i64,
+    events: Vec<Event>,
+    notify: bool,
+) -> Result<()> {
+    let mut reports = Vec::new();
+    for mut event in events {
+        let urls = std::mem::take(&mut event.evidence_urls);
+        reports.push(json!({
+            "topic": event.topic(), "time": event.effective_at.unix_timestamp(),
+            "body": event, "urls": urls
+        }));
+    }
+    let import = Statement {
+        sql: "INSERT INTO incoming(source, topic, effective_at, body, report_id, urls, notify, now)
+              SELECT name, value->>'topic', value->>'time', value->'body', value->>'$.body.id',
+                     value->'urls', ?4 AND succeeded_at IS NOT NULL, ?2
+              FROM sources, json_each(?3)
+              WHERE name=?1 AND attempted_at=?2",
+        args: vec![
+            json!(source),
+            json!(now),
+            json!(serde_json::to_string(&reports)?),
+            json!(i32::from(notify)),
+        ],
+    };
+    let success = Statement {
+        sql: "UPDATE sources SET succeeded_at=?2 WHERE name=?1 AND attempted_at=?2",
+        args: vec![json!(source), json!(now)],
+    };
+    db.batch::<Value>(&[import, success]).await?;
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Freshness {
+    pub name: Source,
+    pub attempted_at: Option<i64>,
+    pub succeeded_at: Option<i64>,
+    pub failed_at: Option<i64>,
+    pub next_poll: i64,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+pub async fn freshness(db: &impl Database, now: i64) -> Result<Vec<Freshness>> {
+    let mut rows = db.batch::<Freshness>(&[Statement {
+        sql: "SELECT name, attempted_at, succeeded_at, failed_at, next_poll FROM sources ORDER BY name",
+        args: vec![],
+    }]).await?;
+    for row in &mut rows {
+        row.stale = row
+            .succeeded_at
+            .is_none_or(|last| now - last >= 900 || row.failed_at.is_some_and(|t| t > last));
+    }
+    Ok(rows)
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    seq: i64,
+    body: String,
+}
+
+#[derive(Serialize)]
+pub struct Page {
+    pub events: Vec<Event>,
+    pub next_cursor: Option<String>,
+}
+
+pub async fn page(db: &impl Database, current: bool, cursor: i64, limit: usize) -> Result<Page> {
+    let mut rows = db
+        .batch::<Entry>(&[Statement {
+            sql: "SELECT seq, json_set(body, '$.evidence_urls',
+                    json((SELECT json_group_array(url) FROM evidence WHERE event_id=e.id))) AS body
+              FROM events e WHERE seq < ?1 AND (?2=0 OR seq IN (
+                SELECT seq FROM (
+                  SELECT seq, row_number() OVER (
+                    PARTITION BY topic ORDER BY effective_at DESC, seq DESC
+                  ) AS rank FROM events
+                ) WHERE rank=1
+              )) ORDER BY seq DESC LIMIT ?3",
+            args: vec![json!(cursor), json!(i32::from(current)), json!(limit + 1)],
+        }])
+        .await?;
+    let next_cursor = (rows.len() > limit).then(|| rows[limit - 1].seq.to_string());
+    rows.truncate(limit);
+    let events = rows
+        .into_iter()
+        .map(|row| serde_json::from_str(&row.body))
+        .collect::<serde_json::Result<_>>()?;
+    Ok(Page {
+        events,
+        next_cursor,
+    })
+}
+
+pub const MAX_ATTEMPTS: u8 = 5;
+
+#[derive(Deserialize)]
+pub struct Delivery {
+    pub event_id: String,
+    pub attempts: u8,
+    pub body: String,
+}
+
+pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
+    let expire = Statement {
+        sql: "UPDATE outbox SET outcome='failed'
+              WHERE outcome IS NULL AND due_at<=?1 AND attempts>=?2",
+        args: vec![json!(now), json!(MAX_ATTEMPTS)],
+    };
+    let lease = Statement {
+        sql: "UPDATE outbox SET attempts=attempts+1, due_at=?1+120
+              WHERE event_id IN (SELECT event_id FROM outbox
+                   WHERE outcome IS NULL AND due_at<=?1 ORDER BY due_at,event_id LIMIT 4)
+              RETURNING event_id, attempts, (SELECT body FROM events WHERE id=outbox.event_id) AS body",
+        args: vec![json!(now)],
+    };
+    db.batch(&[expire, lease]).await
+}
+
+pub enum Outcome {
+    Delivered,
+    Failed,
+    RetryAt(i64),
+}
+
+pub async fn finish(db: &impl Database, job: &Delivery, outcome: Outcome) -> Result<()> {
+    let (state, due) = match outcome {
+        Outcome::Delivered => (Some("delivered"), 0),
+        Outcome::Failed => (Some("failed"), 0),
+        Outcome::RetryAt(t) => (None, t),
+    };
+    db.batch::<Value>(&[Statement {
+        sql: "UPDATE outbox SET outcome=?3, due_at=?4
+              WHERE event_id=?1 AND attempts=?2 AND outcome IS NULL",
+        args: vec![
+            json!(job.event_id),
+            json!(job.attempts),
+            json!(state),
+            json!(due),
+        ],
+    }])
+    .await?;
+    Ok(())
+}

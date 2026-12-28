@@ -1,0 +1,337 @@
+use crate::{Event, Kind, Provider, Scope, Source, Status};
+use serde::Deserialize;
+use serde_json::Value;
+use time::{
+    OffsetDateTime, UtcOffset,
+    format_description::well_known::{Rfc2822, Rfc3339},
+};
+
+pub fn parse(
+    source: Source,
+    body: &str,
+    observed_at: OffsetDateTime,
+) -> Result<Vec<Event>, &'static str> {
+    let now = observed_at.to_offset(UtcOffset::UTC);
+    let mut events = match source {
+        Source::Codex => codex(body, now),
+        Source::Tracker | Source::Claude | Source::Musecode => rss(source, body, now),
+    }?;
+    if events.len() > 512 {
+        return Err("too many reports in a poll");
+    }
+    events.retain(|e| e.status != Status::Confirmed || e.effective_at <= now);
+    for event in &mut events {
+        event.normalize(source);
+    }
+    events.sort_by_key(|event| event.effective_at);
+    Ok(events)
+}
+
+fn utc(value: &str) -> Result<OffsetDateTime, &'static str> {
+    OffsetDateTime::parse(value.trim(), &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(value.trim(), &Rfc2822))
+        .map(|date| date.to_offset(UtcOffset::UTC))
+        .map_err(|_| "invalid event time")
+}
+
+fn words(text: &str) -> String {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn scope(text: &str) -> Scope {
+    for word in text.split_ascii_whitespace() {
+        return match word {
+            "weekly" | "week" | "7d" => Scope::Weekly,
+            "session" | "5h" => Scope::Session,
+            "free" => Scope::Free,
+            "pro" => Scope::Pro,
+            "plus" => Scope::Plus,
+            "team" | "teams" => Scope::Team,
+            "max" => Scope::Max,
+            "enterprise" => Scope::Enterprise,
+            "api" => Scope::Api,
+            "paid" => Scope::Paid,
+            _ => continue,
+        };
+    }
+    Scope::All
+}
+
+#[derive(Deserialize)]
+struct CodexFeed {
+    events: Vec<Report>,
+    signal: Option<Value>,
+    #[serde(default)]
+    radar_context: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Context {
+    id: Value,
+    text: String,
+    url: String,
+    at: String,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    id: Value,
+    #[serde(rename = "type")]
+    category: String,
+    scope: Option<String>,
+    url: Option<String>,
+    announced_at: Option<String>,
+    effective_at: Option<String>,
+    status: Option<String>,
+    preview: Option<Value>,
+    confidence: Option<Value>,
+}
+
+fn external_id(id: Value) -> Option<String> {
+    match id {
+        Value::String(s) if !s.trim().is_empty() => Some(s),
+        Value::Number(n) if n.is_u64() => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn codex(body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
+    let feed: CodexFeed = serde_json::from_str(body).map_err(|_| "invalid Codex feed")?;
+    let mut events = Vec::new();
+    let contexts: Vec<_> = feed
+        .radar_context
+        .into_iter()
+        .filter_map(|raw| {
+            let post: Context = serde_json::from_value(raw).ok()?;
+            if post.url.len() > 2048 {
+                return None;
+            }
+            let text = words(&post.text);
+            let button =
+                text.contains("button") && (text.contains("press") || text.contains("push"));
+            Some((external_id(post.id)?, utc(&post.at).ok()?, button, post.url))
+        })
+        .take(32)
+        .collect();
+    let signal = feed
+        .signal
+        .and_then(|s| serde_json::from_value::<Report>(s).ok());
+    for (item, is_signal) in feed
+        .events
+        .into_iter()
+        .map(|r| (r, false))
+        .chain(signal.map(|r| (r, true)))
+    {
+        let (kind, default) = match words(&item.category).as_str() {
+            "reset" | "reset confirmed" | "confirmed reset" | "usage reset" | "limit reset"
+            | "rate limit reset" => (Kind::Reset, Status::Confirmed),
+            "announcement" | "reset announcement" | "reset announced" | "announced reset"
+            | "scheduled reset" => (Kind::Reset, Status::Announced),
+            "prediction" | "predicted reset" | "reset prediction" | "forecast" => {
+                (Kind::Reset, Status::Predicted)
+            }
+            "bonus" | "bonus usage" | "extra usage" => (Kind::BonusUsage, Status::Confirmed),
+            "limit change" | "limit increase" | "limit decrease" | "rate limit change" => {
+                (Kind::LimitChange, Status::Confirmed)
+            }
+            _ => continue,
+        };
+        if item.preview == Some(Value::Bool(true)) {
+            continue;
+        }
+        let status = match item.status.as_deref() {
+            Some("predicted" | "forecast") => Status::Predicted,
+            Some("announced" | "scheduled") => Status::Announced,
+            Some("confirmed") if !is_signal => Status::Confirmed,
+            None => match item.confidence.as_ref().and_then(Value::as_str) {
+                Some("announced") => Status::Announced,
+                Some("predicted" | "forecast") => Status::Predicted,
+                Some("low" | "unconfirmed" | "rumor") => continue,
+                _ if !is_signal || default != Status::Confirmed => default,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if (is_signal && status != Status::Predicted)
+            || (status == Status::Predicted && item.effective_at.is_none())
+        {
+            continue;
+        }
+        let Some(at) = item.effective_at.or(item.announced_at) else {
+            if is_signal {
+                continue;
+            }
+            return Err("missing event time");
+        };
+        let (Ok(time), Some(id)) = (utc(&at), external_id(item.id)) else {
+            if is_signal {
+                continue;
+            }
+            return Err("invalid Codex event");
+        };
+        let mut urls: Vec<_> = item.url.into_iter().collect();
+        if kind == Kind::Reset && status == Status::Confirmed {
+            for (post_id, at, button, url) in &contexts {
+                let related =
+                    post_id == &id || (*button && (*at - time).abs().whole_seconds() <= 3600);
+                if related && !urls.contains(url) {
+                    urls.push(url.clone());
+                    break;
+                }
+            }
+        }
+        events.push(Event {
+            id,
+            provider: Provider::Codex,
+            scope: scope(&words(&item.scope.unwrap_or_default())),
+            kind,
+            status,
+            observed_at: now,
+            effective_at: time,
+            evidence_urls: urls,
+        });
+    }
+    Ok(events)
+}
+
+#[derive(Deserialize)]
+enum Rss {
+    #[serde(rename = "rss")]
+    Feed { channel: Channel },
+}
+
+#[derive(Deserialize)]
+struct Channel {
+    #[serde(default)]
+    item: Vec<Item>,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    title: String,
+    link: String,
+    guid: Option<String>,
+    #[serde(rename = "pubDate")]
+    published: String,
+    #[serde(default)]
+    description: String,
+}
+
+fn provider_from(text: &str) -> Option<Provider> {
+    text.split_ascii_whitespace().find_map(|s| match s {
+        "codex" => Some(Provider::Codex),
+        "claude" => Some(Provider::Claude),
+        "antigravity" => Some(Provider::Antigravity),
+        "musecode" => Some(Provider::Musecode),
+        _ => None,
+    })
+}
+
+fn headline(text: &str) -> Option<(Kind, Status)> {
+    let has = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    let word = |list: &str| {
+        text.split_ascii_whitespace()
+            .any(|token| list.split_ascii_whitespace().any(|w| w == token))
+    };
+    if word(
+        "no not never possible maybe might could rumor rumors unconfirmed without fake think guess",
+    ) || word(
+        "when why how if cancelled canceled chatter hoping hope waiting button speculation discussion would wish",
+    ) || has(&[
+        "hasn t",
+        "isn t",
+        "didn t",
+        "won t",
+        "may reset",
+        "may have",
+    ]) {
+        return None;
+    }
+    let kind = if has(&[
+        "bonus usage",
+        "extra usage",
+        "bonus credits",
+        "usage bonus",
+        "double usage",
+        "extra credits",
+    ]) {
+        Kind::BonusUsage
+    } else if word("limit limits quota")
+        && word("increase increased decrease decreased change changed raised reduced doubled")
+    {
+        Kind::LimitChange
+    } else if word("reset resets") {
+        Kind::Reset
+    } else {
+        return None;
+    };
+    const LABEL_TERMS: &str = "codex openai claude code anthropic google antigravity musecode
+        weekly session 7d 5h free pro plus team max enterprise paid api all usage rate limit limits
+        quota reset change increase decrease extra bonus credits double prediction forecast predicted
+        on at utc gmt jan feb mar apr may jun jul aug sep oct nov dec
+        january february march april june july august september october november december";
+    let label = text.split_ascii_whitespace().all(|token| {
+        token.bytes().all(|b| b.is_ascii_digit())
+            || LABEL_TERMS
+                .split_ascii_whitespace()
+                .any(|term| term == token)
+    });
+    let status = if word("prediction forecast predicted") {
+        return label.then_some((kind, Status::Predicted));
+    } else if word("announced announcement scheduled upcoming") {
+        Status::Announced
+    } else if word(
+        "confirmed completed detected granted live increased decreased changed raised reduced doubled",
+    ) || has(&["has reset", "have reset", "were reset", "was reset"])
+        || label
+    {
+        Status::Confirmed
+    } else {
+        return None;
+    };
+    Some((kind, status))
+}
+
+fn rss(source: Source, body: &str, now: OffsetDateTime) -> Result<Vec<Event>, &'static str> {
+    let Rss::Feed { channel } = quick_xml::de::from_str(body).map_err(|_| "invalid RSS")?;
+    let mut events = Vec::new();
+    for item in channel.item {
+        if item.title.contains('?') || item.title.len() > 1024 {
+            continue;
+        }
+        let title = words(&item.title);
+        let Some((kind, status)) = headline(&title) else {
+            continue;
+        };
+        let Some(provider) = provider_from(&title).or_else(|| match source {
+            Source::Claude => Some(Provider::Claude),
+            Source::Musecode => Some(Provider::Musecode),
+            _ => provider_from(&words(&item.description)),
+        }) else {
+            continue;
+        };
+        let id = item
+            .guid
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| item.link.clone());
+        if id.trim().is_empty() {
+            return Err("missing item ID");
+        }
+        let effective_at = utc(&item.published)?;
+        events.push(Event {
+            id,
+            provider,
+            scope: scope(&title),
+            kind,
+            status,
+            observed_at: now,
+            effective_at,
+            evidence_urls: vec![item.link],
+        });
+    }
+    Ok(events)
+}

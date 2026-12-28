@@ -1,0 +1,508 @@
+use super::*;
+use futures::executor::block_on;
+use hmac::{Hmac, Mac};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sha2::Sha256;
+use std::{
+    cell::RefCell,
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+const NOW: i64 = 1798459500;
+const CODEX: &str = include_str!("../../tests/fixtures/codex.json");
+const TRACKER: &str = include_str!("../../tests/fixtures/tracker.xml");
+const CLAUDE: &str = include_str!("../../tests/fixtures/claude.xml");
+const MUSE: &str = include_str!("../../tests/fixtures/musecode.xml");
+const QUIET: &str = r#"{"signal":null,"events":[],"radar_context":[]}"#;
+const EMPTY_RSS: &str = "<rss><channel/></rss>";
+const KEY: &str = "local-test-key";
+const URL: &str = "https://receiver.example/events";
+
+struct Sqlite(RefCell<Child>, RefCell<BufReader<ChildStdout>>);
+
+impl Sqlite {
+    fn new() -> Self {
+        let mut child = Command::new("python3")
+            .args(["-IS", "tests/sqlite.py"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        Self(RefCell::new(child), RefCell::new(reader))
+    }
+}
+
+impl Drop for Sqlite {
+    fn drop(&mut self) {
+        let child = self.0.get_mut();
+        child.stdin.take();
+        let status = child.wait().unwrap();
+        assert!(std::thread::panicking() || status.success());
+    }
+}
+
+impl Database for Sqlite {
+    async fn batch<T: DeserializeOwned>(&self, statements: &[store::Statement]) -> Result<Vec<T>> {
+        writeln!(
+            self.0.borrow_mut().stdin.as_mut().unwrap(),
+            "{}",
+            json!(statements)
+        )?;
+        let mut line = String::new();
+        self.1.borrow_mut().read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+struct Sent {
+    id: String,
+    body: String,
+    timestamp: String,
+    signature: String,
+}
+
+struct Fixtures<'a> {
+    codex: &'a str,
+    tracker: &'a str,
+    claude: &'a str,
+    musecode: &'a str,
+    response: u16,
+    posts: RefCell<Vec<Sent>>,
+}
+
+impl Default for Fixtures<'_> {
+    fn default() -> Self {
+        Self {
+            codex: QUIET,
+            tracker: EMPTY_RSS,
+            claude: EMPTY_RSS,
+            musecode: EMPTY_RSS,
+            response: 204,
+            posts: RefCell::default(),
+        }
+    }
+}
+
+impl Http for Fixtures<'_> {
+    async fn send(&self, request: Outbound<'_>) -> Result<Reply> {
+        // Give a second scheduler a turn while the first waits for the network.
+        let mut pending = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        let (status, body) = match request {
+            Outbound::Feed(source) => {
+                let body = match source {
+                    Source::Codex => self.codex,
+                    Source::Tracker => self.tracker,
+                    Source::Claude => self.claude,
+                    Source::Musecode => self.musecode,
+                };
+                match body {
+                    "outage" => return Err("timeout".into()),
+                    "limit" => (429, ""),
+                    _ => (200, body),
+                }
+            }
+            Outbound::Post(url, signed) => {
+                assert_eq!(url, URL);
+                self.posts.borrow_mut().push(Sent {
+                    id: signed.id.into(),
+                    body: signed.body.into(),
+                    timestamp: signed.timestamp,
+                    signature: signed.signature,
+                });
+                (self.response, "")
+            }
+        };
+        Ok(Reply {
+            status,
+            body: body.into(),
+            retry_after: (status == 429).then(|| "900".into()),
+        })
+    }
+}
+
+fn tick(db: &Sqlite, feeds: &Fixtures<'_>, now: i64) {
+    let hook = Webhook::new(URL.into(), KEY.into()).unwrap();
+    block_on(run(db, feeds, now, Some(&hook))).unwrap();
+}
+
+fn get(db: &Sqlite, path: &str, now: i64) -> (u16, Value) {
+    let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+    block_on(api(db, &url, now)).unwrap()
+}
+
+#[test]
+fn december_28_null_signal_and_button_produce_one_signed_alert() {
+    let db = Sqlite::new();
+    let mut body: Value = serde_json::from_str(CODEX).unwrap();
+    body["events"] = json!([]);
+    let context = body.to_string();
+    let mut feeds = Fixtures {
+        codex: &context,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW - 600);
+    tick(&db, &feeds, NOW - 300);
+    assert_eq!(get(&db, "/v1/events", NOW).1["events"], json!([]));
+    assert!(feeds.posts.borrow().is_empty());
+    feeds.codex = CODEX;
+    tick(&db, &feeds, NOW);
+    tick(&db, &feeds, NOW + 300);
+    let events = get(&db, "/v1/events", NOW).1["events"].clone();
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    let e = &events[0];
+    assert_eq!(e["effective_at"], "2026-12-28T12:00:00Z");
+    assert_eq!(e["observed_at"], "2026-12-28T12:05:00Z");
+    assert_eq!(e["status"], "confirmed");
+    assert_eq!(e["evidence_urls"].as_array().unwrap().len(), 2);
+    assert!(
+        e["evidence_urls"]
+            .to_string()
+            .contains("2137338978378641753")
+    );
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 1);
+    let post = &posts[0];
+    assert_eq!(post.id, e["id"]);
+    assert_eq!(post.timestamp, NOW.to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(&post.body).unwrap(),
+        json!({
+            "id":post.id,"kind":"reset","status":"confirmed","provider":"codex","scope":"weekly",
+            "observed_at":"2026-12-28T12:05:00Z","effective_at":"2026-12-28T12:00:00Z"
+        })
+    );
+    let sig = hex::decode(post.signature.strip_prefix("sha256=").unwrap()).unwrap();
+    let verify = |body: &str| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        mac.update(format!("{}.{body}", post.timestamp).as_bytes());
+        mac.verify_slice(&sig).is_ok()
+    };
+    assert!(verify(&post.body));
+    assert!(!verify("{}"));
+}
+
+#[test]
+fn outages_keep_last_good_data_and_first_success_is_per_source() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures {
+        codex: CODEX,
+        tracker: "outage",
+        claude: CLAUDE,
+        musecode: "<html/>",
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let (status, health) = get(&db, "/health", NOW);
+    assert_eq!(status, 503);
+    assert_eq!(health["sources"].as_array().unwrap().len(), 4);
+    let mut snapshot = get(&db, "/v1/current", NOW).1;
+    assert_eq!(snapshot["events"].as_array().unwrap().len(), 2);
+    feeds.codex = "limit";
+    feeds.tracker = TRACKER;
+    feeds.musecode = MUSE;
+    tick(&db, &feeds, NOW + 300);
+    assert!(feeds.posts.borrow().is_empty());
+    snapshot = get(&db, "/v1/current", NOW + 300).1;
+    let sources = snapshot["sources"].as_array().unwrap();
+    let codex = sources.iter().find(|s| s["name"] == "codex").unwrap();
+    assert_eq!(codex["succeeded_at"], NOW);
+    assert_eq!(codex["stale"], true);
+    assert_eq!(codex["next_poll"], NOW + 1200);
+    let events = snapshot["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    let event = |provider: &str| events.iter().find(|e| e["provider"] == provider).unwrap();
+    assert_eq!(event("codex")["evidence_urls"].as_array().unwrap().len(), 3);
+    assert_eq!(event("claude")["kind"], "bonus_usage");
+    assert_eq!(event("claude")["status"], "announced");
+    assert_eq!(event("antigravity")["kind"], "reset");
+    assert_eq!(event("musecode")["kind"], "limit_change");
+    assert!(!snapshot.to_string().contains("untrusted"));
+    feeds.codex = QUIET;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(get(&db, "/health", NOW + 600).0, 503);
+    tick(&db, &feeds, NOW + 1200);
+    assert_eq!(get(&db, "/health", NOW + 1200).0, 200);
+    assert_eq!(get(&db, "/health", NOW + 2100).0, 503);
+    assert!(feeds.posts.borrow().is_empty());
+}
+
+#[test]
+fn prediction_announcement_and_confirmation_survive_pagination_and_replays() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW - 300);
+    let predicted = CODEX.replace("\"reset\"", "\"prediction\"");
+    let announced = CODEX.replace("\"reset\"", "\"announcement\"");
+    feeds.codex = &predicted;
+    tick(&db, &feeds, NOW);
+    assert!(feeds.posts.borrow().is_empty());
+    feeds.codex = &announced;
+    tick(&db, &feeds, NOW + 300);
+    feeds.codex = CODEX;
+    tick(&db, &feeds, NOW + 600);
+    feeds.tracker = TRACKER;
+    tick(&db, &feeds, NOW + 900);
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 3);
+    assert_ne!(posts[0].id, posts[1].id);
+    let page = get(&db, "/v1/events?limit=2", NOW + 900).1;
+    assert_eq!(page["events"][0]["provider"], "antigravity");
+    assert_eq!(page["events"][1]["status"], "confirmed");
+    assert_eq!(page["events"][1]["id"], posts[1].id);
+    let next = format!(
+        "/v1/events?cursor={}",
+        page["next_cursor"].as_str().unwrap()
+    );
+    let history = get(&db, &next, NOW + 900).1;
+    assert_eq!(history["events"][0]["status"], "announced");
+    assert_eq!(history["events"][1]["status"], "predicted");
+    assert!(history["next_cursor"].is_null());
+    for bad in [
+        "?cursor=-1",
+        "?cursor=abc",
+        "?limit=0",
+        "?limit=101",
+        "?url=https://example.com",
+    ] {
+        assert_eq!(get(&db, &format!("/v1/events{bad}"), NOW).0, 400);
+    }
+    assert_eq!(get(&db, "/subscribe", NOW).0, 404);
+}
+
+#[test]
+fn concurrent_runs_and_crashed_senders_converge() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW - 300);
+    feeds.codex = CODEX;
+    feeds.tracker = TRACKER;
+    let hook = Webhook::new(URL.into(), KEY.into()).unwrap();
+    block_on(async {
+        let (a, b) = futures::join!(
+            run(&db, &feeds, NOW, Some(&hook)),
+            run(&db, &feeds, NOW, Some(&hook))
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(feeds.posts.borrow().len(), 2);
+        assert!(
+            store::start_poll(&db, Source::Claude, NOW + 300)
+                .await
+                .unwrap()
+        );
+        let observed = OffsetDateTime::from_unix_timestamp(NOW + 300).unwrap();
+        let events = feed::parse(Source::Claude, CLAUDE, observed).unwrap();
+        store::save(&db, Source::Claude, NOW + 300, events, true)
+            .await
+            .unwrap();
+        let first = store::claim(&db, NOW + 300).await.unwrap().pop().unwrap();
+        assert!(store::claim(&db, NOW + 301).await.unwrap().is_empty());
+        let second = store::claim(&db, NOW + 421).await.unwrap().pop().unwrap();
+        assert_eq!(first.event_id, second.event_id);
+        store::finish(&db, &first, store::Outcome::Delivered)
+            .await
+            .unwrap();
+        store::finish(&db, &second, store::Outcome::RetryAt(NOW + 800))
+            .await
+            .unwrap();
+        assert_eq!(
+            store::claim(&db, NOW + 801).await.unwrap()[0].event_id,
+            second.event_id
+        );
+    });
+}
+
+#[test]
+fn delivery_retries_keep_the_key_and_body_and_respect_retry_after() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW - 300);
+    feeds.codex = CODEX;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW);
+    feeds.codex = "outage";
+    tick(&db, &feeds, NOW + 300);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+    feeds.response = 503;
+    tick(&db, &feeds, NOW + 900);
+    tick(&db, &feeds, NOW + 1200);
+    assert_eq!(feeds.posts.borrow().len(), 2);
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 1500);
+    tick(&db, &feeds, NOW + 3600);
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 3);
+    for post in &posts[1..] {
+        assert_eq!(post.id, posts[0].id);
+        assert_eq!(post.body, posts[0].body);
+        assert_ne!(post.signature, posts[0].signature);
+    }
+}
+
+#[test]
+fn redirects_are_terminal_and_transient_failures_are_bounded() {
+    for (response, expected) in [(302, 1), (400, 1), (503, 5)] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW - 300);
+        feeds.codex = CODEX;
+        feeds.response = response;
+        for i in 0..7 {
+            tick(&db, &feeds, NOW + i * 3600);
+        }
+        assert_eq!(feeds.posts.borrow().len(), expected);
+    }
+}
+
+#[test]
+fn disabled_webhooks_do_not_queue_history() {
+    assert!(Webhook::new("http://receiver.example".into(), KEY.into()).is_none());
+    assert!(Webhook::new("https://user@receiver.example".into(), KEY.into()).is_none());
+    assert!(Webhook::new(URL.into(), String::new()).is_none());
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW - 300);
+    feeds.codex = CODEX;
+    block_on(run(&db, &feeds, NOW, None)).unwrap();
+    tick(&db, &feeds, NOW + 300);
+    assert!(feeds.posts.borrow().is_empty());
+    assert_eq!(
+        get(&db, "/v1/events", NOW + 300).1["events"][0]["provider"],
+        "codex"
+    );
+}
+
+#[test]
+fn speculative_posts_do_not_generate_forecasts_or_confirmations() {
+    let time = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+    for title in [
+        "No reset confirmed",
+        "Reset confirmed?",
+        "Waiting for reset",
+        "Maybe a reset prediction",
+        "Claude may reset",
+        "Claude reset prediction discussion",
+        "I predicted a reset",
+        "Button was pressed",
+    ] {
+        let xml = CLAUDE.replace("Claude Code bonus usage announced", title);
+        assert!(feed::parse(Source::Claude, &xml, time).unwrap().is_empty());
+    }
+    let body = r#"{"events":[],"signal":{"text":"reset likely soon"}}"#;
+    assert!(feed::parse(Source::Codex, body, time).unwrap().is_empty());
+    let body = r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"2026-12-30T00:00:00Z"}}"#;
+    assert_eq!(
+        feed::parse(Source::Codex, body, time).unwrap()[0].status,
+        crate::Status::Predicted
+    );
+    assert!(feed::parse(Source::Tracker, "<html><channel/></html>", time).is_err());
+    let dated = CLAUDE.replace(
+        "Claude Code bonus usage announced",
+        "Claude weekly reset - Dec 28, 2026",
+    );
+    let events = feed::parse(Source::Claude, &dated, time).unwrap();
+    assert_eq!(events[0].status, crate::Status::Confirmed);
+    assert_eq!(events[0].scope, crate::Scope::Weekly);
+}
+
+#[test]
+fn latest_by_effective_time_survives_late_history_and_a_corrected_timestamp() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures {
+        codex: CODEX,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let initial = get(&db, "/v1/current", NOW).1["events"][0]["id"].clone();
+    let corrected = CODEX.replace("07:00:00", "07:01:00");
+    feeds.codex = &corrected;
+    tick(&db, &feeds, NOW + 300);
+    assert!(feeds.posts.borrow().is_empty());
+    let older = CODEX
+        .replace("2026-12-28", "2026-12-27")
+        .replace("2137338978378641752", "older");
+    feeds.codex = &older;
+    tick(&db, &feeds, NOW + 600);
+    let history = get(&db, "/v1/events", NOW + 600).1;
+    assert_eq!(history["events"].as_array().unwrap().len(), 2);
+    let current = get(&db, "/v1/current", NOW + 600).1;
+    assert_eq!(current["events"].as_array().unwrap().len(), 1);
+    assert_eq!(current["events"][0]["id"], initial);
+}
+
+#[test]
+fn a_delayed_poll_cannot_overwrite_a_newer_result() {
+    let db = Sqlite::new();
+    let feeds = Fixtures {
+        codex: CODEX,
+        ..Default::default()
+    };
+    block_on(async {
+        assert!(
+            store::start_poll(&db, Source::Codex, NOW - 300)
+                .await
+                .unwrap()
+        );
+        run(&db, &feeds, NOW, None).await.unwrap();
+        store::failed(&db, Source::Codex, NOW - 300, NOW + 3600)
+            .await
+            .unwrap();
+        store::save(&db, Source::Codex, NOW - 300, Vec::new(), true)
+            .await
+            .unwrap();
+    });
+    let (status, health) = get(&db, "/health", NOW);
+    assert_eq!(status, 200);
+    let codex = health["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "codex")
+        .unwrap();
+    assert_eq!(codex["succeeded_at"], NOW);
+    assert_eq!(codex["next_poll"], NOW + 300);
+    assert_eq!(
+        get(&db, "/v1/events", NOW).1["events"][0]["status"],
+        "confirmed"
+    );
+}
+
+#[test]
+fn a_concurrent_first_import_cannot_silence_a_warm_source() {
+    for cold_first in [true, false] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures {
+            tracker: TRACKER,
+            ..Default::default()
+        };
+        block_on(poll(&db, &feeds, Source::Codex, NOW - 300, true)).unwrap();
+        feeds.codex = CODEX;
+        let mut order = [Source::Tracker, Source::Codex];
+        if !cold_first {
+            order.reverse();
+        }
+        for source in order {
+            block_on(poll(&db, &feeds, source, NOW, true)).unwrap();
+        }
+        tick(&db, &feeds, NOW);
+        tick(&db, &feeds, NOW + 300);
+        let posts = feeds.posts.borrow();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&posts[0].body).unwrap()["provider"],
+            "codex"
+        );
+    }
+}

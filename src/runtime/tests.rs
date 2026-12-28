@@ -506,3 +506,100 @@ fn a_concurrent_first_import_cannot_silence_a_warm_source() {
         );
     }
 }
+
+#[test]
+fn revision_forecast_withdrawal_and_earlier_replacement() {
+    let db = Sqlite::new();
+    let later = r#"{"events":[],"signal":{"id":"a","type":"prediction","effective_at":"2026-12-30T12:00:00Z"}}"#;
+    let earlier = later.replace("30T", "29T").replace("\"a\"", "\"b\"");
+    let mut feeds = Fixtures::default();
+    for (i, (body, expected)) in [
+        (later, Some("2026-12-30T12:00:00Z")),
+        ("outage", Some("2026-12-30T12:00:00Z")),
+        (QUIET, None),
+        (&earlier, Some("2026-12-29T12:00:00Z")),
+        (later, Some("2026-12-30T12:00:00Z")),
+        (&earlier, Some("2026-12-29T12:00:00Z")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        feeds.codex = body;
+        let now = NOW + i as i64 * 300;
+        tick(&db, &feeds, now);
+        let current = get(&db, "/v1/current", now).1;
+        assert_eq!(current["events"][0]["effective_at"].as_str(), expected);
+    }
+    assert_eq!(
+        get(&db, "/v1/events", NOW + 1500).1["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(feeds.posts.borrow().is_empty());
+}
+
+#[test]
+fn revision_rescheduled_announcement_alerts_once_per_time() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    let initial = CODEX
+        .replace("\"reset\"", "\"announcement\"")
+        .replace("07:00:00-05:00", "22:00:00Z");
+    let earlier = initial.replace("22:00:00Z", "18:00:00Z");
+    feeds.codex = &initial;
+    tick(&db, &feeds, NOW + 300);
+    feeds.codex = &earlier;
+    tick(&db, &feeds, NOW + 600);
+    tick(&db, &feeds, NOW + 900);
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 2);
+    assert_ne!(posts[0].id, posts[1].id);
+    assert_eq!(
+        get(&db, "/v1/current", NOW + 900).1["events"][0]["effective_at"],
+        "2026-12-28T18:00:00Z"
+    );
+    assert_eq!(
+        get(&db, "/v1/events", NOW + 900).1["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn revision_bad_siblings_do_not_hide_valid_alerts() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    let mixed = CLAUDE.replace(
+        "</channel>",
+        "<item><title>unrelated</title></item></channel>",
+    );
+    let mut json: Value = serde_json::from_str(CODEX).unwrap();
+    json["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type":"reset","id":"bad","effective_at":"broken"}));
+    let body = json.to_string();
+    feeds.claude = &mixed;
+    feeds.codex = &body;
+    tick(&db, &feeds, NOW + 300);
+    assert_eq!(feeds.posts.borrow().len(), 2);
+    assert_eq!(get(&db, "/health", NOW + 300).0, 503);
+    assert_eq!(
+        get(&db, "/v1/current", NOW + 300).1["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    feeds.claude = CLAUDE;
+    feeds.codex = CODEX;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(get(&db, "/health", NOW + 600).0, 200);
+    assert_eq!(feeds.posts.borrow().len(), 2);
+}

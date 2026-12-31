@@ -2,8 +2,8 @@ use crate::{Event, Kind, Provider, Scope, Source, Status};
 use serde::Deserialize;
 use serde_json::Value;
 use time::{
-    OffsetDateTime, UtcOffset,
-    format_description::well_known::{Rfc2822, Rfc3339},
+    Date, OffsetDateTime, UtcOffset,
+    format_description::well_known::{Iso8601, Rfc2822, Rfc3339},
 };
 
 #[derive(Default)]
@@ -235,6 +235,12 @@ fn index(body: &str, now: OffsetDateTime) -> Result<Feed, &'static str> {
         let block = &data[name];
         match (block["status"].as_str(), block.get("next")) {
             (Some("none" | "estimate"), _) | (Some("announced"), Some(Value::Null)) => {
+                feed.withdrawn.push(provider);
+            }
+            (Some("announced"), Some(Value::String(day)))
+                if matches!(day.as_bytes(), [_, _, _, _, b'-', _, _, b'-', _, _])
+                    && Date::parse(day, &Iso8601::DATE).is_ok() =>
+            {
                 feed.withdrawn.push(provider);
             }
             (Some("overdue"), _) => {}
@@ -509,6 +515,10 @@ mod tests {
         for bad in [
             parse(Source::Index, unknown, OffsetDateTime::UNIX_EPOCH).unwrap(),
             parse_promise(Some(""), post),
+            parse_promise(Some("2026-02-29"), post),
+            parse_promise(Some("2026-13-01"), post),
+            parse_promise(Some("2026-2-03"), post),
+            parse_promise(Some("2026-W01-1"), post),
             parse_promise(Some("2026-12-29T00:00:00"), post),
             parse_promise(Some("2026-12-29X00:00:00Z"), post),
             parse_promise(Some("Tue, 29 Dec 2026 00:00:00 GMT"), post),

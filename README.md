@@ -3,6 +3,7 @@
 Reset Radar is a Rust Cloudflare Worker that reports public changes to AI usage limits. Every five minutes it polls the feeds that are due. It has no LLM dependency and collects no account usage.
 
 [Set up the Worker, run the smoke test, or roll back](docs/operations.md).
+[Take over development and review the open issues](docs/t3-handoff.md).
 
 ## HTTP API
 

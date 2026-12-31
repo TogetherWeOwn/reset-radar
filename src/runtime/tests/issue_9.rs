@@ -1072,3 +1072,145 @@ fn issue_14_conflicting_scopes_keep_the_weekly_delivery() {
         }
     }
 }
+
+fn announcement_at_1235(id: &str, scope: &str, link: &str) -> Value {
+    json!({"id":id, "type":"announcement", "scope":scope,
+        "effective_at":T1235, "url":format!("https://example.org/{link}")})
+}
+
+#[test]
+fn issue_14_return_with_both_scopes_preserves_notice_keys() {
+    let [index, revised, day, later] = [T1230, T1235, "2026-12-29", T1300].map(index_at);
+    let tracker = tracker_at(&[T1235]);
+    let both = json!({"events":[
+        announcement_at_1235("a", "all", "all"),
+        announcement_at_1235("w", "weekly", "weekly")
+    ]})
+    .to_string();
+    for version in [None, Some("5"), Some("6")] {
+        for codex_first in [false, true] {
+            let file = StoreFile::new("both", codex_first, version.is_some());
+            let db = match version {
+                Some(v) => Sqlite::spawn(&[file.0.to_str().unwrap(), v]),
+                None => file.open(false),
+            };
+            let mut feeds = Fixtures::default();
+            tick(&db, &feeds, NOW);
+            if codex_first {
+                feeds.codex = &both;
+            } else {
+                feeds.index = &index;
+            }
+            tick(&db, &feeds, NOW + 300);
+            feeds.codex = &both;
+            for (step, body) in [
+                (2, &index),
+                (3, &revised),
+                (4, &day),
+                (5, &later),
+                (6, &day),
+            ] {
+                feeds.index = body;
+                tick(&db, &feeds, NOW + 300 * step);
+            }
+            let before = get(&db, "/v1/events", NOW + 1800).1["events"].clone();
+            let queue = outbox(&db);
+            assert_eq!(delivery_counts(&db, &feeds, NOW + 1800), [3, 3, 3, 2]);
+            let weekly = before
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["scope"] == "weekly")
+                .unwrap();
+            drop(db);
+
+            let db = file.open(false);
+            assert_eq!(outbox(&db), queue);
+            assert_eq!(get(&db, "/v1/events", NOW + 1800).1["events"], before);
+            feeds.index = &revised;
+            let now = NOW + 2100;
+            assert_eq!(
+                poll_and_count_pending(&db, &feeds, Source::Index, now),
+                1,
+                "version={version:?}, codex_first={codex_first}"
+            );
+            tick(&db, &feeds, now);
+            feeds.tracker = &tracker;
+            tick(&db, &feeds, now + 300);
+            assert_eq!(delivery_counts(&db, &feeds, now + 300), [4, 4, 4, 2]);
+            let current = get(&db, "/v1/current", now + 300).1;
+            let correction = &current["events"][0];
+            assert_eq!(correction["scope"], "all");
+            assert_eq!(correction["effective_at"], T1235);
+            assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+            assert_eq!(current["events"][1]["id"], weekly["id"]);
+            assert_eq!(active_sources(&db, &weekly["id"]), ["codex", "tracker"]);
+            let urls = correction["evidence_urls"].as_array().unwrap();
+            assert!(urls.contains(&json!("https://example.org/all")));
+            assert!(!urls.contains(&json!("https://example.org/weekly")));
+            let delivered = outbox(&db);
+            assert!(queue.iter().all(|row| delivered.contains(row)));
+            let posts = feeds.posts.borrow();
+            assert_eq!(posts[3].id, correction["id"]);
+            for event in get(&db, "/v1/events", now + 300).1["events"]
+                .as_array()
+                .unwrap()
+            {
+                let post = posts.iter().find(|p| p.id == event["id"]).unwrap();
+                let body: Value = serde_json::from_str(&post.body).unwrap();
+                assert_eq!(body["id"], event["id"]);
+                assert_eq!(body["scope"], event["scope"]);
+                assert_eq!(body["effective_at"], event["effective_at"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_14_duplicate_rows_carry_both_links_before_repoll() {
+    let index = index_at(T1230);
+    let revised = index_at(T1235).replace("/plan", "/revised");
+    let row = |link: &str| announcement_at_1235("w", "weekly", link);
+    let previous = json!({"events":[row("previous")]}).to_string();
+    for (x, y) in [("x", "y"), ("y", "x")] {
+        let db = Sqlite::new();
+        tick(&db, &Fixtures::default(), NOW);
+        let mut feeds = Fixtures {
+            index: &index,
+            ..Default::default()
+        };
+        tick(&db, &feeds, NOW + 300);
+        feeds.codex = &previous;
+        tick(&db, &feeds, NOW + 600);
+        let codex = json!({"events":[row(x),row(y)]}).to_string();
+        feeds.codex = &codex;
+        tick(&db, &feeds, NOW + 900);
+        let old = get(&db, "/v1/current", NOW + 900).1["events"][0].clone();
+        assert_eq!(old["evidence_urls"].as_array().unwrap().len(), 5);
+        feeds.index = &revised;
+        let now = NOW + 1200;
+        assert_eq!(poll_and_count_pending(&db, &feeds, Source::Index, now), 1);
+        // A later Codex poll could repair missing evidence and mask the bug.
+        let history = get(&db, "/v1/events", now).1;
+        let current = get(&db, "/v1/current", now).1;
+        assert_eq!(history["events"][1], old);
+        assert_eq!(history["events"][0], current["events"][0]);
+        let mut urls = current["events"][0]["evidence_urls"]
+            .as_array()
+            .unwrap()
+            .clone();
+        urls.sort_by_key(Value::to_string);
+        assert_eq!(
+            json!(urls),
+            json!([
+                "https://example.org/revised",
+                "https://example.org/x",
+                "https://example.org/y",
+                "https://theresetcompany.ai"
+            ])
+        );
+        tick(&db, &feeds, now);
+        assert_eq!(delivery_counts(&db, &feeds, now), [2, 2, 2, 1]);
+        assert_eq!(feeds.posts.borrow()[1].id, current["events"][0]["id"]);
+    }
+}

@@ -34,16 +34,30 @@ pub fn parse(
         event.normalize(source);
     }
     let mut schedules = std::collections::HashMap::new();
-    for event in events.iter().filter(|e| e.status == Status::Announced) {
-        let time = schedules
+    // The store replaces a report's latest links on each poll. Collect all
+    // rows for the same announcement before writing that snapshot once.
+    for event in events.iter_mut().filter(|e| e.status == Status::Announced) {
+        let (time, urls) = schedules
             .entry(event.id.clone())
-            .or_insert(Some(event.effective_at));
+            .or_insert_with(|| (Some(event.effective_at), Vec::new()));
         if *time != Some(event.effective_at) {
             *time = None;
             feed.degraded = true;
         }
+        urls.append(&mut event.evidence_urls);
     }
-    events.retain(|e| schedules.get(&e.id) != Some(&None));
+    events.retain_mut(|event| {
+        if event.status != Status::Announced {
+            return true;
+        }
+        let Some((Some(_), mut urls)) = schedules.remove(&event.id) else {
+            return false;
+        };
+        urls.sort_unstable();
+        urls.dedup();
+        event.evidence_urls = urls;
+        true
+    });
     events.sort_by_key(|event| event.effective_at);
     Ok(feed)
 }

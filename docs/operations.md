@@ -56,6 +56,8 @@ Migration 0005 replaces the incoming report trigger. An unchanged Index return c
 
 Migration 0006 keeps an unchanged return from reusing a schedule it previously left. When an Index correction matches both all-scope and weekly reports, it keeps their evidence separate so a later weekly report can reuse its own event. The migration replaces two triggers and leaves the existing queue intact.
 
+Migration 0007 replaces the incoming report trigger. When the Index returns to a superseded all-scope match, it now creates a correction and leaves the weekly delivery key in place. The migration preserves history and the queue. It does not replay missed notices or infer report links from past events.
+
 Before upgrading from 0002, pause the trigger, wait for in-flight work to finish and record the database bookmark and Worker version. Check for a delivered announcement from either Index or weekly Codex with a pending retry from the other. Time proximity alone cannot establish that two promises are identical.
 
 ```sql
@@ -72,7 +74,7 @@ WHERE sent.outcome='delivered' AND retry.outcome IS NULL
         AND p.source='index' AND p.topic='["codex","all","reset","announced"]'));
 ```
 
-To test on disposable SQLite, seed one matching pair on 0002 and repeat after upgrading through 0006. Swap the delivered and pending outcomes. In each direction expect one row at 0, +300 and ±600 seconds with the pending job's attempts and due time. Expect none at ±601 seconds, with a different source or topic, or with a failed job instead of a pending one. The [queue queries](#resume-delivery) must still list every pending or failed job in its respective result.
+To test on disposable SQLite, seed one matching pair on 0002 and repeat after upgrading through 0007. Swap the delivered and pending outcomes. In each direction expect one row at 0, +300 and ±600 seconds with the pending job's attempts and due time. Expect none at ±601 seconds, with a different source or topic, or with a failed job instead of a pending one. The [queue queries](#resume-delivery) must still list every pending or failed job in its respective result.
 
 Apply migrations in order and compare the IDs, evidence and queue with the pre-upgrade records. Both active events can remain in current. A supported retry from either feed keeps its original due time, attempt count, payload and key. Resuming delivery can therefore notify the receiver twice for one promise under different keys. Event-ID deduplication alone cannot prevent that. Preserve the audit records and follow the [resumption checks](#resume-delivery). A Worker rollback leaves the new trigger installed.
 

@@ -1,33 +1,54 @@
--- The Index has no scope field. Its Codex promise can corroborate a Codex
--- weekly announcement in either direction without changing either report's ID.
+-- Before 0003 every report shared its event's topic. Retain the actual
+-- topic from now on, even if the first report is later withdrawn.
+ALTER TABLE reports ADD COLUMN topic TEXT;
+UPDATE reports SET topic=(SELECT topic FROM events WHERE id=reports.event_id);
+CREATE INDEX active_report_times ON reports(effective_at) WHERE active=1;
+
+CREATE VIEW active_reports AS
+SELECT r.series, r.event_id, r.source, r.topic,
+       r.effective_at, e.effective_at AS event_time, e.seq
+FROM reports r JOIN events e ON e.id=r.event_id WHERE r.active=1;
+
+-- Only the Index lacks a scope. Tracker can corroborate an exact weekly time.
+CREATE VIEW weekly_sources(source, tolerance) AS VALUES ('codex', 600), ('tracker', 0);
+
 CREATE VIEW report_match_topics AS
-SELECT id, source, topic, effective_at, seq, NULL AS match_source FROM events
+SELECT *, topic AS match_topic, NULL AS match_source, 600 AS tolerance FROM active_reports
 UNION ALL
-SELECT id, source, '["codex","weekly","reset","announced"]', effective_at, seq, 'codex'
-FROM events WHERE source='index' AND topic='["codex","all","reset","announced"]'
+SELECT r.*, '["codex","weekly","reset","announced"]', w.source, w.tolerance
+FROM active_reports r CROSS JOIN weekly_sources w
+WHERE r.source='index' AND r.topic='["codex","all","reset","announced"]'
 UNION ALL
-SELECT id, source, '["codex","all","reset","announced"]', effective_at, seq, 'index'
-FROM events WHERE source='codex' AND topic='["codex","weekly","reset","announced"]';
+SELECT r.*, '["codex","all","reset","announced"]', 'index', w.tolerance
+FROM active_reports r JOIN weekly_sources w ON w.source=r.source
+WHERE r.topic='["codex","weekly","reset","announced"]';
 
 DROP TRIGGER merge_report;
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
-    INSERT INTO reports(series, source, effective_at, predicted, event_id)
-    VALUES (NEW.series, NEW.source, NEW.effective_at, NEW.body->>'status'='predicted', COALESCE((
-        SELECT id FROM report_match_topics AS candidate
-        WHERE topic = NEW.topic AND (match_source IS NULL OR match_source = NEW.source)
+    INSERT INTO reports(series, source, topic, effective_at, predicted, event_id)
+    VALUES (NEW.series, NEW.source, NEW.topic, NEW.effective_at, NEW.body->>'status'='predicted', COALESCE((
+        SELECT event_id FROM report_match_topics AS candidate
+        WHERE series<>NEW.series AND match_topic=NEW.topic
+          AND (match_source IS NULL OR match_source=NEW.source)
           AND effective_at BETWEEN NEW.effective_at - 600 AND NEW.effective_at + 600
-          AND (effective_at = NEW.effective_at OR (
-              source <> NEW.source AND NOT EXISTS (
-                  -- An unchanged withdrawn Index promise can rejoin a still-supported event.
-                  SELECT 1 FROM reports WHERE series=NEW.series AND event_id=candidate.id
-                    AND (NEW.source<>'index' OR active=1 OR effective_at<>NEW.effective_at)
+          AND abs(effective_at - NEW.effective_at) <= tolerance
+          -- Don't chain approximate matches or bridge distinct times from
+          -- one source or incompatible scopes through the Index.
+          AND NOT EXISTS (
+              SELECT 1 FROM active_reports AS peer
+              WHERE peer.event_id=candidate.event_id AND peer.series<>NEW.series AND (
+                  abs(peer.effective_at - NEW.effective_at)>600
+                  OR (peer.source=NEW.source AND peer.effective_at<>NEW.effective_at)
+                  OR (peer.source<>'index' AND NEW.source<>'index' AND peer.topic<>NEW.topic)
               )
-          ))
-          AND EXISTS (
-              SELECT 1 FROM reports WHERE event_id=candidate.id AND active=1 AND series<>NEW.series
-                AND (match_source IS NULL OR reports.source=candidate.source)
           )
+          -- A revision must leave its previous schedule. An unchanged, withdrawn
+          -- Index report can rejoin it while another report remains active.
+          AND (event_time=NEW.effective_at OR NOT EXISTS (
+              SELECT 1 FROM reports WHERE series=NEW.series AND event_id=candidate.event_id
+                AND (NEW.source<>'index' OR active=1 OR effective_at<>NEW.effective_at)
+          ))
         ORDER BY abs(effective_at - NEW.effective_at), match_source IS NOT NULL, seq LIMIT 1
     ), NEW.report_id))
     ON CONFLICT(series) DO UPDATE SET active=1, effective_at=excluded.effective_at, event_id=excluded.event_id
@@ -42,10 +63,9 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     WHERE NEW.body->>'status'='announced' AND active=1 AND effective_at=NEW.effective_at
       AND EXISTS (
           SELECT 1 FROM report_match_topics AS candidate
-          WHERE id=reports.event_id AND topic=NEW.topic
-            AND (match_source IS NULL OR (match_source=NEW.source AND source=reports.source))
-            AND effective_at<>NEW.effective_at
-            AND effective_at BETWEEN NEW.effective_at - 600 AND NEW.effective_at + 600
+          WHERE candidate.series=reports.series AND match_topic=NEW.topic
+            AND (match_source IS NULL OR match_source=NEW.source)
+            AND event_time<>NEW.effective_at
       )
       AND EXISTS (SELECT 1 FROM reports WHERE series=NEW.series AND event_id=NEW.report_id);
 

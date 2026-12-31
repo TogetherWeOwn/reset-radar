@@ -1,3 +1,24 @@
+-- Index may share the weekly event even though an independent all-scope
+-- report supports the same schedule. Remember that other key before either
+-- report moves, including when Index is temporarily withdrawn.
+CREATE TABLE index_all_matches (
+    series TEXT NOT NULL REFERENCES reports(series),
+    effective_at INTEGER NOT NULL,
+    event_id TEXT NOT NULL REFERENCES events(id),
+    PRIMARY KEY (series, effective_at, event_id)
+);
+
+CREATE TRIGGER leave_index_match BEFORE UPDATE OF effective_at ON reports
+WHEN OLD.effective_at<>NEW.effective_at
+ AND OLD.topic='["codex","all","reset","announced"]' BEGIN
+    INSERT INTO index_all_matches(series, effective_at, event_id)
+    SELECT i.series, i.effective_at, a.event_id
+    FROM reports i JOIN active_reports a ON a.effective_at=i.effective_at AND a.topic=i.topic
+    WHERE i.source='index' AND a.source='codex' AND i.effective_at=OLD.effective_at
+      AND (i.series=OLD.series OR a.series=OLD.series)
+    ON CONFLICT DO NOTHING;
+END;
+
 DROP TRIGGER merge_report;
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
@@ -33,11 +54,19 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
           AND NOT EXISTS (
               SELECT 1 FROM superseded_reports
               WHERE series=NEW.series AND event_id=candidate.event_id
+              UNION ALL
+              -- A Codex departure alone doesn't invalidate an unchanged Index.
+              SELECT 1 FROM index_all_matches
+              WHERE prior.effective_at<>NEW.effective_at AND series=NEW.series
+                AND effective_at=NEW.effective_at AND event_id=candidate.event_id
           )
           -- If the exact all-scope match is a return, skipping it in favor
           -- of a weekly sibling would swallow the Index correction.
           AND NOT (NEW.source='index' AND prior.effective_at<>NEW.effective_at
                    AND candidate.topic<>NEW.topic AND EXISTS (
+              SELECT 1 FROM index_all_matches
+              WHERE series=NEW.series AND effective_at=NEW.effective_at
+              UNION ALL
               SELECT 1 FROM active_reports AS exact
               JOIN superseded_reports AS departed ON departed.event_id=exact.event_id
               WHERE departed.series=NEW.series AND exact.topic=NEW.topic
@@ -69,11 +98,17 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
             -- An Index correction can take exact all or weekly support,
             -- never both. Prefer the same scope as in candidate selection.
             AND (NEW.source<>'index' OR candidate.topic=NEW.topic OR NOT EXISTS (
+                SELECT 1 FROM index_all_matches
+                WHERE series=NEW.series AND effective_at=NEW.effective_at
+                UNION ALL
                 SELECT 1 FROM active_reports AS exact
                 WHERE exact.source<>'index' AND exact.topic=NEW.topic
                   AND exact.effective_at=NEW.effective_at
             ))
             AND (event_time<>NEW.effective_at OR EXISTS (
+                SELECT 1 FROM index_all_matches
+                WHERE series=NEW.series AND effective_at=NEW.effective_at AND event_id=candidate.event_id
+                UNION ALL
                 SELECT 1 FROM superseded_reports
                 WHERE series=NEW.series AND event_id=candidate.event_id
             ))

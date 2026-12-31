@@ -1214,3 +1214,159 @@ fn issue_14_duplicate_rows_carry_both_links_before_repoll() {
         assert_eq!(feeds.posts.borrow()[1].id, current["events"][0]["id"]);
     }
 }
+
+fn scoped_promises(weekly: &str, all: &str, weekly_first: bool) -> [Value; 2] {
+    let report = |scope: &str, time: &str| {
+        json!({
+            "id":scope, "type":"announcement", "scope":scope,
+            "effective_at":time, "url":format!("https://example.org/{scope}")
+        })
+    };
+    let mut events = [report("all", all), report("weekly", weekly)];
+    if weekly_first {
+        events.reverse();
+    }
+    events
+}
+
+#[test]
+fn paired_scope_corrections() {
+    const EARLY: &str = "2026-12-29T12:25:00Z";
+    const LATE: &str = "2026-12-29T12:50:00Z";
+    let [early, late, day] = [EARLY, LATE, "2026-12-29"].map(index_at);
+    let tracker = tracker_at(&[EARLY]);
+    for upgrade in [false, true] {
+        for weekly_first in [true, false] {
+            for index_first in [true, false] {
+                let snapshot =
+                    |time| json!({"events":scoped_promises(EARLY,time,weekly_first)}).to_string();
+                let both = snapshot(EARLY);
+                let moved = snapshot(LATE);
+                let file = StoreFile::new("paired", index_first, upgrade);
+                let db = file.open(upgrade);
+                let mut feeds = Fixtures::default();
+                tick(&db, &feeds, NOW);
+                feeds.index = &early;
+                tick(&db, &feeds, NOW + 300);
+                feeds.codex = &both;
+                tick(&db, &feeds, NOW + 600);
+                let original = outbox(&db);
+                let history = get(&db, "/v1/events", NOW + 600).1;
+                drop(db);
+                let db = file.open(false);
+                assert_eq!(outbox(&db), original);
+                assert_eq!(get(&db, "/v1/events", NOW + 600).1, history);
+                feeds.index = &late;
+                tick(&db, &feeds, NOW + 900);
+                feeds.codex = &moved;
+                tick(&db, &feeds, NOW + 1200);
+                feeds.index = &day;
+                tick(&db, &feeds, NOW + 1500);
+                feeds.index = &early;
+                feeds.codex = &both;
+                let first = if index_first {
+                    Source::Index
+                } else {
+                    Source::Codex
+                };
+                assert_eq!(poll_and_count_pending(&db, &feeds, first, NOW + 1800), 1);
+                let pending = outbox(&db)
+                    .into_iter()
+                    .find(|row| row["outcome"].is_null())
+                    .unwrap();
+                // On upgrade, retry the correction while Index is withdrawn.
+                if upgrade {
+                    feeds.response = 503;
+                }
+                tick(&db, &feeds, NOW + 1800);
+                feeds.response = 204;
+                for step in [7, 10] {
+                    feeds.index = &day;
+                    tick(&db, &feeds, NOW + 300 * step);
+                    assert_eq!(active_sources(&db, &pending["event_id"]), ["codex"]);
+                    feeds.tracker = &tracker;
+                    tick(&db, &feeds, NOW + 300 * (step + 1));
+                    feeds.index = &early;
+                    tick(&db, &feeds, NOW + 300 * (step + 2));
+                }
+                let now = NOW + 3600;
+                let events = get(&db, "/v1/events", now).1;
+                let correction = &events["events"][0];
+                let requests = if upgrade { 5 } else { 4 };
+                // Weekly can retain the original Index key (topic all). Current
+                // shows only the latest event per original topic.
+                let shared = weekly_first && !upgrade;
+                let current = if shared { 1 } else { 2 };
+                assert_eq!(delivery_counts(&db, &feeds, now), [requests, 4, 4, current]);
+                assert_eq!(correction["id"], pending["event_id"]);
+                assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+                assert_eq!(correction["effective_at"], EARLY);
+                assert_eq!(
+                    correction["evidence_urls"],
+                    json!([
+                        "https://example.org/all",
+                        "https://example.org/plan",
+                        "https://theresetcompany.ai"
+                    ])
+                );
+                let weekly = &history["events"][usize::from(shared)];
+                let sibling = &events["events"][if shared { 3 } else { 2 }];
+                assert_eq!(sibling["id"], weekly["id"]);
+                assert_eq!(active_sources(&db, &sibling["id"]), ["codex", "tracker"]);
+                assert!(
+                    sibling["evidence_urls"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("https://example.org/tracker-0"))
+                );
+                let delivered = outbox(&db);
+                assert!(original.iter().all(|row| delivered.contains(row)));
+                let posts = feeds.posts.borrow();
+                assert_eq!(posts[3].id, correction["id"]);
+                if upgrade {
+                    assert_eq!(posts[4].id, posts[3].id);
+                    assert_eq!(posts[4].body, posts[3].body);
+                    assert!(delivered.contains(
+                        &json!({"event_id":posts[3].id,"attempts":2,"outcome":"delivered"})
+                    ));
+                }
+                assert_eq!(get(&db, "/v1/current", now).1["events"][0], *correction);
+            }
+        }
+    }
+}
+
+#[test]
+fn index_only_scope_corrections() {
+    let [early, late] = [T1230, T1300].map(index_at);
+    for weekly_first in [true, false] {
+        let events = scoped_promises(T1230, T1230, weekly_first);
+        let single = json!({"events":[events[0]]}).to_string();
+        let both = json!({"events":events}).to_string();
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &early;
+        tick(&db, &feeds, NOW + 300);
+        feeds.codex = &single;
+        tick(&db, &feeds, NOW + 600);
+        feeds.codex = &both;
+        tick(&db, &feeds, NOW + 900);
+        for (i, index) in [&late, &early, &late, &early].into_iter().enumerate() {
+            feeds.index = index;
+            tick(&db, &feeds, NOW + 1200 + 300 * i as i64);
+        }
+        assert_eq!(
+            delivery_counts(&db, &feeds, NOW + 2100),
+            [6, 6, 6, if weekly_first { 1 } else { 2 }]
+        );
+        let history = get(&db, "/v1/events", NOW + 2100).1;
+        for i in [0, 2] {
+            let correction = &history["events"][i];
+            assert_eq!(correction["effective_at"], T1230);
+            let links = correction["evidence_urls"].as_array().unwrap();
+            assert!(links.contains(&json!("https://example.org/all")));
+            assert!(!links.contains(&json!("https://example.org/weekly")));
+        }
+    }
+}

@@ -446,3 +446,211 @@ fn weekly_match_includes_exactly_ten_minutes() {
         }
     }
 }
+
+const T1230: &str = "2026-12-29T12:30:00Z";
+const T1235: &str = "2026-12-29T12:35:00Z";
+const T1300: &str = "2026-12-29T13:00:00Z";
+
+fn index_at(time: &str) -> String {
+    let mut list = index_promise();
+    list["codex"]["next"] = json!(time);
+    list.to_string()
+}
+
+fn tracker_at(times: &[&str]) -> String {
+    let mut rss = String::from("<rss><channel>");
+    for (i, time) in times.iter().enumerate() {
+        rss.push_str(&format!(
+            "<item><title>Codex weekly reset scheduled</title>\
+             <link>https://example.org/tracker-{i}</link><guid>t{i}</guid>\
+             <pubDate>{time}</pubDate></item>"
+        ));
+    }
+    rss + "</channel></rss>"
+}
+
+fn poll_and_count_pending(db: &Sqlite, feeds: &Fixtures<'_>, source: Source, now: i64) -> usize {
+    block_on(poll(db, feeds, source, now, true)).unwrap();
+    outbox(db).iter().filter(|r| r["outcome"].is_null()).count()
+}
+
+#[test]
+fn supported_return_creates_one_correction_after_upgrade() {
+    let index = index_at(T1230);
+    let revised_index = index_at(T1300);
+    let codex = weekly(&[T1230]);
+    let revised_codex = weekly(&[T1300]);
+    use Source::{Codex, Index};
+    for (first, moving) in [
+        (Index, Index),
+        (Codex, Index),
+        (Index, Codex),
+        (Codex, Codex),
+    ] {
+        let file = StoreFile::new("return", moving == Source::Codex, true);
+        let db = Sqlite::spawn(&[file.0.to_str().unwrap(), "3"]);
+        tick(&db, &Fixtures::default(), NOW);
+        let mut feeds = Fixtures {
+            index: &index,
+            codex: &codex,
+            ..Default::default()
+        };
+        block_on(poll(&db, &feeds, first, NOW + 300, true)).unwrap();
+        tick(&db, &feeds, NOW + 300);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 300), [1; 4]);
+        let original = outbox(&db);
+        drop(db);
+
+        let db = file.open(false);
+        assert_eq!(outbox(&db), original);
+        if moving == Source::Index {
+            feeds.index = &revised_index;
+        } else {
+            feeds.codex = &revised_codex;
+        }
+        tick(&db, &feeds, NOW + 600);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 600)[..3], [2; 3]);
+        drop(db);
+
+        let db = file.open(false);
+        feeds.index = &index;
+        feeds.codex = &codex;
+        let now = NOW + 900;
+        assert_eq!(poll_and_count_pending(&db, &feeds, moving, now), 1);
+        let current = get(&db, "/v1/current", now).1;
+        let event = &current["events"][0];
+        let urls = event["evidence_urls"].as_array().unwrap();
+        assert!(urls.contains(&json!("https://example.org/plan")));
+        assert!(urls.contains(&json!("https://example.org/plan-0")));
+        tick(&db, &feeds, now);
+        tick(&db, &feeds, now + 300);
+        assert_eq!(delivery_counts(&db, &feeds, now + 300), [3, 3, 3, 1]);
+        let posts = feeds.posts.borrow();
+        assert_ne!(posts[0].id, posts[2].id);
+        assert_eq!(event["id"], posts[2].id);
+        assert!(posts[2].body.contains(T1230));
+    }
+}
+
+#[test]
+fn nearby_weekly_revisions_keep_both_schedules_in_either_order() {
+    let revised = ["2026-12-29T12:32:00Z", "2026-12-29T12:37:00Z"];
+    let codex = weekly(&revised);
+    let tracker = tracker_at(&revised);
+    for first in [Source::Codex, Source::Tracker] {
+        let db = Sqlite::new();
+        tick(&db, &Fixtures::default(), NOW);
+        let mut feeds = Fixtures {
+            codex: &weekly(&[T1230, T1235]),
+            tracker: &tracker_at(&[T1230, T1235]),
+            ..Default::default()
+        };
+        block_on(poll(&db, &feeds, first, NOW + 300, true)).unwrap();
+        tick(&db, &feeds, NOW + 300);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 300), [2, 2, 2, 1]);
+
+        feeds.codex = &codex;
+        feeds.tracker = &tracker;
+        let now = NOW + 600;
+        assert_eq!(
+            poll_and_count_pending(&db, &feeds, first, now),
+            2,
+            "{first:?}"
+        );
+        tick(&db, &feeds, now);
+        tick(&db, &feeds, now + 300);
+        assert_eq!(delivery_counts(&db, &feeds, now + 300), [4, 4, 4, 1]);
+        let current = get(&db, "/v1/current", now + 300).1;
+        assert_eq!(current["events"][0]["effective_at"], revised[1]);
+        let history = get(&db, "/v1/events", now + 300).1;
+        let posts = feeds.posts.borrow();
+        for (i, time) in revised.iter().enumerate() {
+            let event = &history["events"][1 - i];
+            assert_eq!(event["effective_at"], *time);
+            assert!(
+                posts
+                    .iter()
+                    .any(|p| p.id == event["id"] && p.body.contains(time))
+            );
+            let urls = event["evidence_urls"].as_array().unwrap();
+            assert!(urls.contains(&json!(format!("https://example.org/plan-{i}"))));
+            assert!(urls.contains(&json!(format!("https://example.org/tracker-{i}"))));
+            assert_eq!(urls.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn tracker_keeps_the_original_index_match_after_codex_moves() {
+    let db = Sqlite::new();
+    tick(&db, &Fixtures::default(), NOW);
+    let index = index_at(T1230);
+    let mut feeds = Fixtures {
+        index: &index,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW + 300);
+    let original = feeds.posts.borrow()[0].id.clone();
+    let codex = weekly(&[T1235]);
+    feeds.codex = &codex;
+    let tracker = tracker_at(&[T1235]);
+    feeds.tracker = &tracker;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 600), [1; 4]);
+    let moved = weekly(&[T1300]);
+    feeds.codex = &moved;
+    tick(&db, &feeds, NOW + 900);
+    let delivered = outbox(&db);
+    feeds.index = INDEX;
+    tick(&db, &feeds, NOW + 1200);
+    feeds.index = &index;
+    assert_eq!(
+        poll_and_count_pending(&db, &feeds, Source::Index, NOW + 1500),
+        0
+    );
+    tick(&db, &feeds, NOW + 1500);
+    tick(&db, &feeds, NOW + 1800);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 1800), [2; 4]);
+    assert_eq!(outbox(&db), delivered);
+    let current = get(&db, "/v1/current", NOW + 1800).1;
+    assert_eq!(current["events"][1]["id"], original);
+    assert!(
+        current["events"][1]["evidence_urls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("https://example.org/tracker-0"))
+    );
+}
+
+#[test]
+fn exact_reassignment_carries_only_the_supporting_reports_links() {
+    let db = Sqlite::new();
+    tick(&db, &Fixtures::default(), NOW);
+    let mut feeds = Fixtures {
+        index: &index_at(T1230),
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW + 300);
+    let codex = weekly(&[T1235]);
+    feeds.codex = &codex;
+    tick(&db, &feeds, NOW + 600);
+    let revised = index_at(T1235).replace("/plan", "/revised");
+    feeds.index = &revised;
+    let now = NOW + 900;
+    block_on(poll(&db, &feeds, Source::Index, now, true)).unwrap();
+    let history = get(&db, "/v1/events", now).1;
+    let urls = history["events"][0]["evidence_urls"].as_array().unwrap();
+    assert!(urls.contains(&json!("https://example.org/revised")));
+    assert!(!urls.contains(&json!("https://example.org/plan")));
+    assert!(
+        urls.contains(&json!("https://example.org/plan-0")),
+        "{urls:?}"
+    );
+    assert_eq!(
+        history["events"][1]["evidence_urls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

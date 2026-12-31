@@ -12,8 +12,10 @@ migrations = sorted(Path("migrations").glob("*.sql"))
 limit = int(sys.argv[2]) if len(sys.argv) > 2 else len(migrations)
 for number, migration in enumerate(migrations[:limit], 1):
     if number > version:
-        db.executescript(migration.read_text())
-        db.execute(f"PRAGMA user_version = {number}")
+        with db:
+            # executescript commits any pending transaction, so begin inside it.
+            db.executescript("BEGIN;\n" + migration.read_text())
+            db.execute(f"PRAGMA user_version = {number}")
 for line in sys.stdin:
     with db:
         for query in json.loads(line):

@@ -899,3 +899,176 @@ fn issue_14_upgrade_from_0002_keeps_separate_pending_retry() {
         outbox(&db).contains(&json!({"event_id":posts[1].id, "attempts":2, "outcome":"delivered"}))
     );
 }
+
+fn open_before_correction(file: &StoreFile, upgrade: bool) -> Sqlite {
+    if upgrade {
+        Sqlite::spawn(&[file.0.to_str().unwrap(), "5"])
+    } else {
+        file.open(false)
+    }
+}
+
+#[test]
+fn issue_14_departure_after_a_date_only_return() {
+    let [index, revised, day, later] = [T1230, T1235, "2026-12-29", T1300].map(index_at);
+    let codex = weekly(&[T1230]);
+    for upgrade in [false, true] {
+        let file = StoreFile::new("departure", false, upgrade);
+        let db = open_before_correction(&file, upgrade);
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &index;
+        tick(&db, &feeds, NOW + 300);
+        feeds.codex = &codex;
+        tick(&db, &feeds, NOW + 600);
+        feeds.index = &revised;
+        tick(&db, &feeds, NOW + 900);
+        feeds.index = &day;
+        tick(&db, &feeds, NOW + 1200);
+        feeds.index = &revised;
+        tick(&db, &feeds, NOW + 1500);
+        let history = get(&db, "/v1/events", NOW + 1500).1["events"].clone();
+        let original = json!(feeds.posts.borrow()[0].id);
+        let support = active_sources(&db, &original);
+        let queue = outbox(&db);
+        drop(db);
+
+        let db = file.open(false);
+        assert_eq!(outbox(&db), queue);
+        assert_eq!(get(&db, "/v1/events", NOW + 1500).1["events"], history);
+        assert_eq!(active_sources(&db, &original), support);
+        feeds.index = &later;
+        tick(&db, &feeds, NOW + 1800);
+        assert_eq!(get(&db, "/health", NOW + 1800).0, 200);
+        assert_eq!(active_sources(&db, &original), ["codex"]);
+        assert!(feeds.posts.borrow().last().unwrap().body.contains(T1300));
+        let departures: Vec<Value> = db
+            .execute(json!([{
+                "sql":"SELECT event_id FROM superseded_reports ORDER BY rowid", "args":[]
+            }]))
+            .unwrap();
+        assert_eq!(departures[0]["event_id"], original);
+        if upgrade {
+            // 0005 already rejoined the departed event. Leaving it again must succeed.
+            assert_eq!(support, ["codex", "index"]);
+            assert_eq!(departures.len(), 1);
+            assert_eq!(delivery_counts(&db, &feeds, NOW + 1800), [3, 3, 3, 1]);
+        } else {
+            assert_eq!(support, ["codex"]);
+            assert_eq!(departures.len(), 2);
+            assert_eq!(departures[1]["event_id"], history[0]["id"]);
+            assert_eq!(history[0]["effective_at"], T1235);
+            assert_ne!(history[0]["id"], history[1]["id"]);
+            assert_eq!(delivery_counts(&db, &feeds, NOW + 1800), [4, 4, 4, 1]);
+        }
+    }
+}
+
+#[test]
+fn issue_14_conflicting_scopes_keep_the_weekly_delivery() {
+    use Source::{Codex, Index};
+    let [index, revised, day, later] = [T1230, T1235, "2026-12-29", T1300].map(index_at);
+    let tracker = tracker_at(&[T1235]);
+    let event = |scope: &str| {
+        json!({
+            "id":scope, "type":"announcement", "scope":scope,
+            "effective_at":T1235, "url":format!("https://example.org/{scope}")
+        })
+    };
+    let all = json!({"events":[event("all")]}).to_string();
+    let weekly = json!({"events":[event("weekly")]}).to_string();
+    let both = json!({"events":[event("all"),event("weekly")]}).to_string();
+    let weekly_job = |db: &Sqlite| -> Value {
+        let rows: Vec<Value> = db
+            .execute(json!([{
+                "sql":"SELECT o.* FROM active_reports r JOIN outbox o USING(event_id)
+                       WHERE r.source='codex' AND r.topic->>'$[1]'='weekly'",
+                "args":[]
+            }]))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].clone()
+    };
+    for (first, tracker_first) in [
+        (&all, false),
+        (&weekly, false),
+        (&all, true),
+        (&weekly, true),
+    ] {
+        // After a pause, only the weekly job still has support. With a 503
+        // both jobs were attempted before the pause and one retries after it.
+        for (response, expected_posts, attempts) in
+            [(Some(204), 4, 1), (None, 1, 1), (Some(503), 3, 2)]
+        {
+            let retry = response == Some(503);
+            let file = StoreFile::new("scopes", tracker_first, retry);
+            let db = open_before_correction(&file, retry);
+            let mut feeds = Fixtures::default();
+            tick(&db, &feeds, NOW);
+            feeds.index = &index;
+            assert_eq!(poll_and_count_pending(&db, &feeds, Index, NOW + 300), 1);
+            feeds.codex = first;
+            assert_eq!(poll_and_count_pending(&db, &feeds, Codex, NOW + 600), 1);
+            feeds.codex = &both;
+            assert_eq!(poll_and_count_pending(&db, &feeds, Codex, NOW + 900), 2);
+            if let Some(status) = response {
+                feeds.response = status;
+                tick(&db, &feeds, NOW + 900);
+            }
+            let before = weekly_job(&db);
+            let id = &before["event_id"];
+            if retry {
+                assert_eq!(before["due_at"], NOW + 1200);
+            }
+            drop(db);
+
+            let db = file.open(false);
+            assert_eq!(weekly_job(&db), before);
+            for (step, body) in [
+                (4, &revised),
+                (5, &day),
+                (6, &later),
+                (7, &day),
+                (8, &revised),
+            ] {
+                feeds.index = body;
+                if tracker_first && step == 7 {
+                    feeds.tracker = &tracker;
+                }
+                let now = NOW + 300 * step;
+                if response == Some(204) {
+                    tick(&db, &feeds, now);
+                } else {
+                    block_on(run(&db, &feeds, now, None)).unwrap();
+                }
+            }
+            let after_return = weekly_job(&db);
+            feeds.response = 204;
+            feeds.tracker = &tracker;
+            tick(&db, &feeds, NOW + 2700);
+            tick(&db, &feeds, NOW + 3000);
+            let posts = feeds.posts.borrow();
+            let sends: Vec<_> = posts.iter().filter(|p| p.id == *id).collect();
+            assert_eq!(
+                posts.len(),
+                expected_posts,
+                "first={first}, tracker_first={tracker_first}, response={response:?}"
+            );
+            assert_eq!(after_return, before);
+            assert_eq!(sends.len(), attempts);
+            assert_eq!(sends[0].body, sends.last().unwrap().body);
+            assert_eq!(
+                weekly_job(&db),
+                json!({"event_id":id,"outcome":"delivered","attempts":attempts,"due_at":0})
+            );
+            let history = get(&db, "/v1/events", NOW + 3000).1;
+            assert_eq!(history["events"].as_array().unwrap().len(), 4);
+            assert_eq!(active_sources(&db, id), ["codex", "tracker"]);
+            let correction = &history["events"][0];
+            assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+            let urls = correction["evidence_urls"].as_array().unwrap();
+            assert!(urls.contains(&json!("https://example.org/all")));
+            assert!(!urls.contains(&json!("https://example.org/weekly")));
+        }
+    }
+}

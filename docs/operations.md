@@ -54,21 +54,27 @@ A fresh database starts with 503 health. Expect 200 after all feeds succeed. Ins
 
 Migration 0005 replaces the incoming report trigger. An unchanged Index return can keep its previous event when a compatible active report is still within ten minutes, even if a more distant report joined during withdrawal. The migration leaves existing reports, evidence, event IDs and outbox rows in place.
 
-Before upgrading from 0002, pause the trigger, wait for in-flight work to finish and record the database bookmark and Worker version. Check for pending weekly retries near a delivered Index promise. This query flags candidates for operator review. Time proximity alone cannot establish that two promises are identical.
+Migration 0006 keeps an unchanged return from reusing a schedule it previously left. When an Index correction matches both all-scope and weekly reports, it keeps their evidence separate so a later weekly report can reuse its own event. The migration replaces two triggers and leaves the existing queue intact.
+
+Before upgrading from 0002, pause the trigger, wait for in-flight work to finish and record the database bookmark and Worker version. Check for a delivered announcement from either Index or weekly Codex with a pending retry from the other. Time proximity alone cannot establish that two promises are identical.
 
 ```sql
-SELECT i.id AS delivered_index, c.id AS pending_codex,
-       i.effective_at AS index_time, c.effective_at AS codex_time,
+SELECT d.id AS delivered_id, p.id AS pending_id,
+       d.effective_at AS delivered_time, p.effective_at AS pending_time,
        retry.attempts, retry.due_at
-FROM events i JOIN outbox sent ON sent.event_id=i.id
-JOIN events c ON c.effective_at BETWEEN i.effective_at-600 AND i.effective_at+600
-JOIN outbox retry ON retry.event_id=c.id
-WHERE i.source='index' AND i.topic='["codex","all","reset","announced"]'
-  AND c.source='codex' AND c.topic='["codex","weekly","reset","announced"]'
-  AND sent.outcome='delivered' AND retry.outcome IS NULL;
+FROM events d JOIN outbox sent ON sent.event_id=d.id
+JOIN events p ON p.effective_at BETWEEN d.effective_at-600 AND d.effective_at+600
+JOIN outbox retry ON retry.event_id=p.id
+WHERE sent.outcome='delivered' AND retry.outcome IS NULL
+  AND ((d.source='index' AND d.topic='["codex","all","reset","announced"]'
+        AND p.source='codex' AND p.topic='["codex","weekly","reset","announced"]')
+    OR (d.source='codex' AND d.topic='["codex","weekly","reset","announced"]'
+        AND p.source='index' AND p.topic='["codex","all","reset","announced"]'));
 ```
 
-Apply migrations in order and compare the IDs, evidence and queue with the pre-upgrade records. Both active events can remain in current. A supported Codex retry keeps its original due time, attempt count, payload and key. Resuming delivery can therefore notify the receiver twice for one promise under different keys. Event-ID deduplication alone cannot prevent that. Keep delivery paused until the operator has reviewed the candidates with the receiver and authorized resumption. Preserve the audit records. A Worker rollback leaves the new trigger installed.
+To test on disposable SQLite, seed one matching pair on 0002 and repeat after upgrading through 0006. Swap the delivered and pending outcomes. In each direction expect one row at 0, +300 and ±600 seconds with the pending job's attempts and due time. Expect none at ±601 seconds, with a different source or topic, or with a failed job instead of a pending one. The [queue queries](#resume-delivery) must still list every pending or failed job in its respective result.
+
+Apply migrations in order and compare the IDs, evidence and queue with the pre-upgrade records. Both active events can remain in current. A supported retry from either feed keeps its original due time, attempt count, payload and key. Resuming delivery can therefore notify the receiver twice for one promise under different keys. Event-ID deduplication alone cannot prevent that. Preserve the audit records and follow the [resumption checks](#resume-delivery). A Worker rollback leaves the new trigger installed.
 
 ## Configure an operator environment
 
@@ -78,16 +84,20 @@ Apply migrations in order and compare the IDs, evidence and queue with the pre-u
 4. To enable alerts, configure `WEBHOOK_URL` and `WEBHOOK_SECRET` as encrypted Worker secrets. Use one HTTPS destination without embedded credentials and a random signing secret shared with its receiver. Keep secret values out of Wrangler configuration and version control.
 5. Check the [receiver contract](../README.md#webhook-contract) before enabling the five-minute trigger. There is no public registration route.
 
-Missing or invalid webhook settings disable new alerts and pause pending deliveries. Re-enabling delivery resumes the existing queue. Check pending jobs before changing the destination.
+## Resume delivery
+
+Missing or invalid webhook settings disable new alerts and pause pending deliveries. Re-enabling delivery resumes the existing queue. Before changing the destination or reactivating the webhook or trigger, including after rollback, keep delivery paused. Run the [pair query](#upgrade-a-populated-database) and review every pending and failed row below, even if no pairs match.
 
 ```sql
 SELECT event_id, attempts, due_at FROM outbox WHERE outcome IS NULL;
 SELECT event_id, attempts FROM outbox WHERE outcome = 'failed';
 ```
 
+Resume only after the operator has reviewed the candidates with the receiver and explicitly authorized resumption.
+
 ## Roll back
 
 1. Pause the Cron Trigger in Cloudflare. Disable the webhook if deliveries must stop. Allow in-flight requests to finish.
 2. Restore the previous Worker version from the deployment history. For a first installation, leave the trigger disabled.
 3. Keep the additive D1 tables and their deduplication records. A Worker rollback does not revert D1. If a database restore is necessary, review writes since the bookmark first. Restoring an older outbox can replay acknowledged alerts.
-4. Verify health and event reads on the restored version if it supports them. Confirm the receiver still deduplicates by event ID before resuming the trigger.
+4. Verify health and event reads on the restored version if it supports them. Confirm the receiver still deduplicates by event ID. Complete the [resumption checks](#resume-delivery), including operator authorization, before reactivating the webhook or trigger.

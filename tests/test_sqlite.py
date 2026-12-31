@@ -1,4 +1,5 @@
 """Regression tests for the local SQLite migration harness."""
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -39,4 +40,67 @@ class MigrationTest(unittest.TestCase):
                 self.assertEqual(rows, [("r", "weekly")])
             upgraded = path.read_bytes()
             subprocess.run(upgrade, input=b"", check=True)
+            self.assertEqual(path.read_bytes(), upgraded)
+
+    def test_each_later_migration_preserves_outbox_on_failure_and_retry(self):
+        migrations = sorted(Path("migrations").glob("*.sql"))
+        for version, migration in enumerate(migrations[2:], start=3):
+            with self.subTest(migration=migration.name):
+                self.check_upgrade(migrations[:version])
+
+    def check_upgrade(self, migrations):
+        version = len(migrations)
+        migration = migrations[-1]
+        harness = Path("tests/sqlite.py").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "radar.db"
+            scripts = root / "migrations"
+            scripts.mkdir()
+            for prior in migrations[:-1]:
+                shutil.copyfile(prior, scripts / prior.name)
+
+            def upgrade(check=True):
+                return subprocess.run(
+                    [sys.executable, harness, path],
+                    cwd=root, input=b"", capture_output=True, check=check,
+                )
+
+            def assert_persisted(expected_version):
+                with closing(sqlite3.connect(path)) as db:
+                    actual = db.execute("PRAGMA user_version").fetchone()
+                    self.assertEqual(actual, (expected_version,))
+                    rows = db.execute(
+                        "SELECT event_id, attempts, due_at, outcome FROM outbox"
+                    )
+                    self.assertEqual(rows.fetchall(), [("e", 2, 600, None)])
+
+            upgrade()
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    PRAGMA foreign_keys = ON;
+                    INSERT INTO events VALUES (1, 'e', 'codex', 'weekly', 1, '{}');
+                    INSERT INTO outbox VALUES ('e', 2, 600, NULL);
+                """)
+            assert_persisted(version - 1)
+            before = path.read_bytes()
+
+            # Fail after the real DDL and a write to the pending delivery queue.
+            target = scripts / migration.name
+            target.write_text(migration.read_text() + """
+                DELETE FROM outbox;
+                SELECT * FROM injected_migration_failure;
+            """)
+            failed = upgrade(check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"no such table: injected_migration_failure", failed.stderr)
+            assert_persisted(version - 1)
+            self.assertEqual(path.read_bytes(), before)
+
+            shutil.copyfile(migration, target)
+            upgrade()
+            assert_persisted(version)
+            upgraded = path.read_bytes()
+            upgrade()
+            assert_persisted(version)
             self.assertEqual(path.read_bytes(), upgraded)

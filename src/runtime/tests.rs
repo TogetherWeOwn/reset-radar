@@ -977,6 +977,76 @@ fn index_promise_ends_when_the_team_takes_its_time_back() {
 }
 
 #[test]
+fn index_day_only_withdraws_the_time_and_keeps_history() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    let plan = list.to_string();
+    list["codex"]["next"] = json!("2026-12-28");
+    let day = list.to_string();
+    let mut feeds = Fixtures {
+        index: &plan,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let promised = get(&db, "/v1/current", NOW).1["events"].clone();
+    assert_eq!(promised.as_array().unwrap().len(), 1);
+    for (step, body, health, tagged) in [
+        (1, day.as_str(), 200, true),
+        (2, &day, 200, true),
+        (3, "outage", 503, true),
+        (4, &day, 200, false),
+        (5, "unchanged", 200, true),
+    ] {
+        feeds.index = body;
+        let now = NOW + step * 300;
+        tick(&db, &feeds, now);
+        assert_eq!(get(&db, "/v1/current", now).1["events"], json!([]));
+        assert_eq!(get(&db, "/v1/events", now).1["events"], promised);
+        assert_eq!(get(&db, "/health", now).0, health);
+        assert_eq!(
+            feeds.index_tags.borrow()[step as usize].as_deref(),
+            tagged.then_some(r#""v1""#)
+        );
+        assert!(feeds.posts.borrow().is_empty());
+    }
+}
+
+#[test]
+fn index_day_only_leaves_an_independent_codex_announcement_active() {
+    let db = Sqlite::new();
+    let mut list = index_promise();
+    let plan = list.to_string();
+    let mut feeds = Fixtures {
+        codex: r#"{"events":[{"id":"a","type":"announcement","effective_at":"2026-12-28T18:00:00Z","url":"https://example.org/other"}]}"#,
+        index: &plan,
+        ..Default::default()
+    };
+    tick(&db, &feeds, NOW);
+    let history = get(&db, "/v1/events", NOW).1["events"].clone();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+
+    list["codex"]["next"] = json!("2026-02-29");
+    let invalid = list.to_string();
+    list["codex"]["next"] = json!("2026-12-28");
+    let day = list.to_string();
+    for (step, body, health, expected) in [
+        (1, &invalid, 503, "2026-12-29T00:00:00Z"),
+        (2, &day, 200, "2026-12-28T18:00:00Z"),
+    ] {
+        feeds.index = body;
+        let now = NOW + step * 300;
+        tick(&db, &feeds, now);
+        assert_eq!(get(&db, "/health", now).0, health);
+        let current = get(&db, "/v1/current", now).1;
+        assert_eq!(current["events"].as_array().unwrap().len(), 1);
+        assert_eq!(current["events"][0]["effective_at"], expected);
+        assert_eq!(get(&db, "/v1/events", now).1["events"], history);
+    }
+    assert_eq!(feeds.index_tags.borrow()[2], None);
+    assert!(feeds.posts.borrow().is_empty());
+}
+
+#[test]
 fn index_broken_block_preserves_only_that_providers_promise() {
     let db = Sqlite::new();
     let mut list = index_promise();

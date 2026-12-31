@@ -17,6 +17,7 @@ Run these commands from the repository root.
 
 ```sh
 cargo fmt --all -- --check
+python3 -B -m unittest discover -s tests -v
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release --target wasm32-unknown-unknown
@@ -48,6 +49,26 @@ curl http://localhost:8787/v1/current
 ```
 
 A fresh database starts with 503 health. Expect 200 after all feeds succeed. Inspect `sources` for stale feeds if any request fails. Repeat the scheduled request within the same five-minute window. Existing event IDs should stay unchanged. Stop Wrangler with Ctrl+C.
+
+## Upgrade a populated database
+
+Migration 0005 replaces the incoming report trigger. An unchanged Index return can keep its previous event when a compatible active report is still within ten minutes, even if a more distant report joined during withdrawal. The migration leaves existing reports, evidence, event IDs and outbox rows in place.
+
+Before upgrading from 0002, pause the trigger, wait for in-flight work to finish and record the database bookmark and Worker version. Check for pending weekly retries near a delivered Index promise. This query flags candidates for operator review. Time proximity alone cannot establish that two promises are identical.
+
+```sql
+SELECT i.id AS delivered_index, c.id AS pending_codex,
+       i.effective_at AS index_time, c.effective_at AS codex_time,
+       retry.attempts, retry.due_at
+FROM events i JOIN outbox sent ON sent.event_id=i.id
+JOIN events c ON c.effective_at BETWEEN i.effective_at-600 AND i.effective_at+600
+JOIN outbox retry ON retry.event_id=c.id
+WHERE i.source='index' AND i.topic='["codex","all","reset","announced"]'
+  AND c.source='codex' AND c.topic='["codex","weekly","reset","announced"]'
+  AND sent.outcome='delivered' AND retry.outcome IS NULL;
+```
+
+Apply migrations in order and compare the IDs, evidence and queue with the pre-upgrade records. Both active events can remain in current. A supported Codex retry keeps its original due time, attempt count, payload and key. Resuming delivery can therefore notify the receiver twice for one promise under different keys. Event-ID deduplication alone cannot prevent that. Keep delivery paused until the operator has reviewed the candidates with the receiver and authorized resumption. Preserve the audit records. A Worker rollback leaves the new trigger installed.
 
 ## Configure an operator environment
 

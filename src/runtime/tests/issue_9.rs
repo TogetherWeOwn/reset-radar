@@ -654,3 +654,248 @@ fn exact_reassignment_carries_only_the_supporting_reports_links() {
         3
     );
 }
+
+const T1241: &str = "2026-12-29T12:41:00Z";
+
+fn open_for_issue_14(file: &StoreFile, upgrade: bool) -> Sqlite {
+    if upgrade {
+        Sqlite::spawn(&[file.0.to_str().unwrap(), "4"])
+    } else {
+        file.open(false)
+    }
+}
+
+fn withdraw_before_tracker<'a>(
+    db: &Sqlite,
+    codex_first: bool,
+    index: &'a str,
+    codex: &'a str,
+    tracker: &'a str,
+) -> Fixtures<'a> {
+    let mut feeds = Fixtures::default();
+    tick(db, &feeds, NOW);
+    if codex_first {
+        feeds.codex = codex;
+    } else {
+        feeds.index = index;
+    }
+    tick(db, &feeds, NOW + 300);
+    assert_eq!(delivery_counts(db, &feeds, NOW + 300), [1; 4]);
+    feeds.index = index;
+    feeds.codex = codex;
+    tick(db, &feeds, NOW + 600);
+    feeds.index = INDEX;
+    tick(db, &feeds, NOW + 900);
+    feeds.tracker = tracker;
+    tick(db, &feeds, NOW + 1200);
+    assert_eq!(delivery_counts(db, &feeds, NOW + 1200), [1; 4]);
+    feeds
+}
+
+fn active_sources(db: &Sqlite, id: &Value) -> Vec<String> {
+    let rows: Vec<Value> = db
+        .execute(json!([{
+            "sql":"SELECT source FROM active_reports WHERE event_id=?1 ORDER BY source",
+            "args":[id]
+        }]))
+        .unwrap();
+    rows.into_iter()
+        .map(|r| r["source"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// #14. Tracker joins via Codex while the Index is absent. Its distance from
+// the Index must not invalidate the original, still supported match.
+#[test]
+fn issue_14_repeated_index_returns_keep_the_supported_event() {
+    let index = index_at(T1230);
+    let codex = weekly(&[T1235]);
+    let mut failures = Vec::new();
+    for time in ["2026-12-29T12:40:00Z", "2026-12-29T12:40:01Z", T1241] {
+        let tracker = tracker_at(&[time]);
+        for upgrade in [false, true] {
+            for codex_first in [false, true] {
+                let file = StoreFile::new("supported", codex_first, upgrade);
+                let db = open_for_issue_14(&file, upgrade);
+                let mut feeds = withdraw_before_tracker(&db, codex_first, &index, &codex, &tracker);
+                let original = outbox(&db);
+                let history = get(&db, "/v1/events", NOW + 1200).1["events"].clone();
+                assert_eq!(history[0]["id"], original[0]["event_id"]);
+                assert_eq!(history[0]["evidence_urls"].as_array().unwrap().len(), 4);
+                drop(db);
+
+                let db = file.open(false);
+                for now in [NOW + 1500, NOW + 2100, NOW + 2700] {
+                    let id = &history[0]["id"];
+                    assert_eq!(active_sources(&db, id), ["codex", "tracker"]);
+                    feeds.index = &index;
+                    let pending = poll_and_count_pending(&db, &feeds, Source::Index, now);
+                    tick(&db, &feeds, now);
+                    let counts = delivery_counts(&db, &feeds, now);
+                    if pending != 0 || counts != [1; 4] {
+                        failures.push((time, upgrade, codex_first, pending, counts));
+                    } else {
+                        assert_eq!(outbox(&db), original);
+                        assert_eq!(get(&db, "/v1/current", now).1["events"], history);
+                        assert_eq!(active_sources(&db, id), ["codex", "index", "tracker"]);
+                    }
+                    feeds.index = INDEX;
+                    tick(&db, &feeds, now + 300);
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "time, upgrade, Codex first, pending, [posts, delivered, history, current]: {failures:?}"
+    );
+}
+
+#[test]
+fn issue_14_changed_return_reassigns_exact_support_and_ignores_late_polls() {
+    for upgrade in [false, true] {
+        let file = StoreFile::new("changed-return", false, upgrade);
+        let db = open_for_issue_14(&file, upgrade);
+        let index = index_at(T1230);
+        let codex = weekly(&[T1235]);
+        let tracker = tracker_at(&[T1241]);
+        let mut feeds = withdraw_before_tracker(&db, false, &index, &codex, &tracker);
+        let original = get(&db, "/v1/events", NOW + 1200).1["events"][0].clone();
+        drop(db);
+
+        let db = file.open(false);
+        let late = NOW + 1500;
+        assert!(
+            block_on(store::start_poll(&db, Source::Index, late))
+                .unwrap()
+                .is_some()
+        );
+        let revised = index_at(T1235).replace("/plan", "/revised");
+        feeds.index = &revised;
+        let now = late + 300;
+        assert_eq!(poll_and_count_pending(&db, &feeds, Source::Index, now), 1);
+        let old = feed::parse(
+            Source::Index,
+            &index,
+            OffsetDateTime::from_unix_timestamp(late).unwrap(),
+        )
+        .unwrap();
+        block_on(store::save(&db, Source::Index, late, old, None, true)).unwrap();
+        tick(&db, &feeds, now);
+        assert_eq!(delivery_counts(&db, &feeds, now), [2, 2, 2, 1]);
+        let history = get(&db, "/v1/events", now).1;
+        assert_eq!(history["events"][1], original);
+        let correction = &history["events"][0];
+        assert_eq!(correction["id"], feeds.posts.borrow()[1].id);
+        assert_eq!(correction["effective_at"], T1235);
+        assert_eq!(active_sources(&db, &original["id"]), ["tracker"]);
+        assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+        let urls = correction["evidence_urls"].as_array().unwrap();
+        assert_eq!(urls.len(), 3);
+        assert!(urls.contains(&json!("https://example.org/revised")));
+        assert!(urls.contains(&json!("https://example.org/plan-0")));
+
+        feeds.index = INDEX;
+        tick(&db, &feeds, now + 300);
+        feeds.index = &revised;
+        tick(&db, &feeds, now + 600);
+        assert_eq!(
+            get(&db, "/v1/events", now + 600).1["events"],
+            history["events"]
+        );
+        // Revising back to the original time is another correction.
+        feeds.index = &index;
+        tick(&db, &feeds, now + 900);
+        assert_eq!(delivery_counts(&db, &feeds, now + 900), [3, 3, 3, 1]);
+        assert_ne!(feeds.posts.borrow()[2].id, original["id"]);
+    }
+}
+
+#[test]
+fn issue_14_new_index_cannot_chain_through_weekly_or_merge_session() {
+    for upgrade in [false, true] {
+        let file = StoreFile::new("new-index", true, upgrade);
+        let db = open_for_issue_14(&file, upgrade);
+        tick(&db, &Fixtures::default(), NOW);
+        let mut feeds = Fixtures {
+            codex: &weekly(&[T1235]),
+            tracker: &tracker_at(&[T1241]),
+            ..Default::default()
+        };
+        tick(&db, &feeds, NOW + 300);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 300), [1; 4]);
+        drop(db);
+
+        let db = file.open(false);
+        let index = index_at(T1230);
+        feeds.index = &index;
+        assert_eq!(
+            poll_and_count_pending(&db, &feeds, Source::Index, NOW + 600),
+            1
+        );
+        let mut distinct: Value = serde_json::from_str(&weekly(&[T1235, T1230, T1300])).unwrap();
+        distinct["events"][1]["scope"] = json!("session");
+        let distinct = distinct.to_string();
+        feeds.codex = &distinct;
+        tick(&db, &feeds, NOW + 600);
+        tick(&db, &feeds, NOW + 900);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 900), [4, 4, 4, 3]);
+        let posts = feeds.posts.borrow();
+        assert!(
+            posts
+                .iter()
+                .any(|p| p.body.contains(T1230) && p.body.contains("session"))
+        );
+        assert!(posts.iter().any(|p| p.body.contains(T1300)));
+    }
+}
+
+#[test]
+fn issue_14_upgrade_from_0002_keeps_separate_pending_retry() {
+    let file = StoreFile::new("split-retry", false, true);
+    let db = file.open(true);
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    let index = index_at(T1230);
+    feeds.index = &index;
+    tick(&db, &feeds, NOW + 300);
+    let codex = weekly(&[T1235]);
+    feeds.codex = &codex;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 600);
+    let queue = |db: &Sqlite| -> Vec<Value> {
+        db.execute(json!([{"sql":"SELECT * FROM outbox ORDER BY due_at", "args":[]}]))
+            .unwrap()
+    };
+    let before = queue(&db);
+    let history = get(&db, "/v1/events", NOW + 600).1["events"].clone();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(
+        before,
+        [
+            json!({"event_id":history[1]["id"], "attempts":1, "due_at":0, "outcome":"delivered"}),
+            json!({"event_id":history[0]["id"], "attempts":1, "due_at":NOW+1500, "outcome":null})
+        ]
+    );
+    drop(db);
+
+    let db = file.open(false);
+    assert_eq!(queue(&db), before);
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(queue(&db), before);
+    assert_eq!(feeds.posts.borrow().len(), 2);
+    tick(&db, &feeds, NOW + 1500);
+    tick(&db, &feeds, NOW + 1800);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 1800), [3, 2, 2, 2]);
+    assert_eq!(get(&db, "/v1/events", NOW + 1800).1["events"], history);
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts[0].id, history[1]["id"]);
+    assert_eq!(posts[1].id, history[0]["id"]);
+    assert_eq!(posts[1].id, posts[2].id);
+    assert_eq!(posts[2].timestamp, (NOW + 1500).to_string());
+    assert_eq!(posts[1].body, posts[2].body);
+    assert!(
+        outbox(&db).contains(&json!({"event_id":posts[1].id, "attempts":2, "outcome":"delivered"}))
+    );
+}

@@ -4,11 +4,16 @@ import sqlite3
 import sys
 from pathlib import Path
 
-db = sqlite3.connect(":memory:")
+db = sqlite3.connect(sys.argv[1] if len(sys.argv) > 1 else ":memory:")
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA foreign_keys = ON")
-db.executescript(Path("migrations/0001_radar.sql").read_text())
-db.executescript(Path("migrations/0002_index.sql").read_text())
+version = db.execute("PRAGMA user_version").fetchone()[0]
+migrations = sorted(Path("migrations").glob("*.sql"))
+limit = int(sys.argv[2]) if len(sys.argv) > 2 else len(migrations)
+for number, migration in enumerate(migrations[:limit], 1):
+    if number > version:
+        db.executescript(migration.read_text())
+        db.execute(f"PRAGMA user_version = {number}")
 for line in sys.stdin:
     with db:
         for query in json.loads(line):

@@ -25,14 +25,26 @@ struct Sqlite(RefCell<Child>, RefCell<BufReader<ChildStdout>>);
 
 impl Sqlite {
     fn new() -> Self {
+        Self::spawn(&[])
+    }
+
+    fn spawn(args: &[&str]) -> Self {
         let mut child = Command::new("python3")
             .args(["-IS", "tests/sqlite.py"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let reader = BufReader::new(child.stdout.take().unwrap());
         Self(RefCell::new(child), RefCell::new(reader))
+    }
+
+    fn execute<T: DeserializeOwned>(&self, statements: Value) -> Result<Vec<T>> {
+        writeln!(self.0.borrow_mut().stdin.as_mut().unwrap(), "{statements}")?;
+        let mut line = String::new();
+        self.1.borrow_mut().read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
     }
 }
 
@@ -47,16 +59,11 @@ impl Drop for Sqlite {
 
 impl Database for Sqlite {
     async fn batch<T: DeserializeOwned>(&self, statements: &[store::Statement]) -> Result<Vec<T>> {
-        writeln!(
-            self.0.borrow_mut().stdin.as_mut().unwrap(),
-            "{}",
-            json!(statements)
-        )?;
-        let mut line = String::new();
-        self.1.borrow_mut().read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        self.execute(json!(statements))
     }
 }
+
+mod issue_9;
 
 struct Sent {
     id: String,

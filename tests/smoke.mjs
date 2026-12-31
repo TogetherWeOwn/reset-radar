@@ -1,7 +1,7 @@
 // Exercise the packaged Wasm without a Cloudflare account or network access.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 
@@ -23,8 +23,9 @@ registerHooks({
 globalThis.addEventListener = () => {};
 
 const db = new DatabaseSync(":memory:");
-db.exec(read("migrations/0001_radar.sql"));
-db.exec(read("migrations/0002_index.sql"));
+for (const migration of readdirSync("migrations").filter(name => name.endsWith(".sql")).sort()) {
+  db.exec(read(`migrations/${migration}`));
+}
 class D1Database {
   prepare(sql) {
     const statement = db.prepare(sql);

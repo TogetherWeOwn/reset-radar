@@ -54,6 +54,8 @@ Codex events stand on their own when `signal` is null. A signal needs an explici
 
 The Worker hashes the source, upstream ID, provider, scope, kind, and status. RSS uses the GUID or link. Forecast and announcement IDs also include the scheduled time. An edited announcement time supersedes that report and creates a history entry, even when it moves back to a previous time. The first poll of each revision supplies its unique ID. Retries stop when no active report supports the old event. Confirmations keep their ID across timestamp corrections. D1 maps repeat reports to their first event and adds new evidence links. Reports with matching provider, scope, kind, and status merge when their effective times match. Across sources, the nearest match within ten minutes also qualifies. This can combine distinct changes close together or miss a delayed report. A status change gets its own history entry. D1 stores no post text, descriptions, or feed archives.
 
+For announced Codex resets, an Index `all` report can match a Codex feed `weekly` report within that same ten-minute window. The merged event uses the first report's ID, scope, and effective time. If the Index withdraws and then repeats the same time while the other report still supports the event, it rejoins that event without another alert. Reports already stored separately before this rule can still appear separately in current while both remain active.
+
 New first-party adapters can add a fixed source to `src/lib.rs`, seed its row in a migration, and return the same `Event` from `src/feed.rs`.
 
 ## Webhook contract

@@ -1229,10 +1229,11 @@ fn scoped_promises(weekly: &str, all: &str, weekly_first: bool) -> [Value; 2] {
     events
 }
 
+const EARLY: &str = "2026-12-29T12:25:00Z";
+const LATE: &str = "2026-12-29T12:50:00Z";
+
 #[test]
 fn paired_scope_corrections() {
-    const EARLY: &str = "2026-12-29T12:25:00Z";
-    const LATE: &str = "2026-12-29T12:50:00Z";
     let [early, late, day] = [EARLY, LATE, "2026-12-29"].map(index_at);
     let tracker = tracker_at(&[EARLY]);
     for upgrade in [false, true] {
@@ -1369,4 +1370,312 @@ fn index_only_scope_corrections() {
             assert!(!links.contains(&json!("https://example.org/weekly")));
         }
     }
+}
+
+const T1215: &str = "2026-12-29T12:15:00Z";
+const T1305: &str = "2026-12-29T13:05:00Z";
+
+fn all_at_1215(url: &str) -> String {
+    json!({"events":[{
+        "id":"all", "type":"announcement", "scope":"all", "effective_at":T1215, "url":url
+    }]})
+    .to_string()
+}
+
+#[test]
+fn legacy_index_departure_before_0003_retries_one_correction() {
+    let file = StoreFile::new("legacy-index", false, true);
+    let db = file.open(true);
+    let [early, late] = [T1215, T1305].map(index_at);
+    let all = all_at_1215("https://example.org/all");
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.index = &early;
+    tick(&db, &feeds, NOW + 300);
+    feeds.codex = &all;
+    tick(&db, &feeds, NOW + 600);
+    feeds.index = &late;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 900), [2, 2, 2, 1]);
+    let original = outbox(&db);
+    let history = get(&db, "/v1/events", NOW + 900).1;
+    drop(db);
+
+    let db = file.open(false);
+    assert_eq!(outbox(&db), original);
+    assert_eq!(get(&db, "/v1/events", NOW + 900).1, history);
+    drop(db);
+
+    let db = file.open(false);
+    feeds.index = &early;
+    feeds.response = 503;
+    tick(&db, &feeds, NOW + 1200);
+    let pending = outbox(&db);
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 1500);
+    let now = NOW + 1800;
+    tick(&db, &feeds, now);
+    assert_eq!(delivery_counts(&db, &feeds, now), [4, 3, 3, 1]);
+    let posts = feeds.posts.borrow();
+    assert!(pending.contains(&json!({"event_id":posts[2].id,"attempts":1,"outcome":null})));
+    assert_eq!(posts[2].id, posts[3].id);
+    assert_eq!(posts[2].body, posts[3].body);
+    assert_ne!(posts[0].id, posts[2].id);
+    let correction = &get(&db, "/v1/current", now).1["events"][0];
+    assert_eq!(correction["id"], posts[2].id);
+    assert_eq!(correction["effective_at"], T1215);
+    assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+    let delivered = outbox(&db);
+    assert!(original.iter().all(|row| delivered.contains(row)));
+    assert!(
+        delivered.contains(&json!({"event_id":posts[2].id,"attempts":2,"outcome":"delivered"}))
+    );
+}
+
+#[test]
+fn legacy_codex_links_do_not_prove_an_index_departure() {
+    let file = StoreFile::new("legacy-links", true, true);
+    let db = file.open(true);
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    // Codex alone can supply both links that an Index match would leave.
+    let first = all_at_1215("https://example.org/plan");
+    let second = all_at_1215("https://theresetcompany.ai");
+    feeds.codex = &first;
+    tick(&db, &feeds, NOW + 300);
+    feeds.codex = &second;
+    tick(&db, &feeds, NOW + 600);
+    let [early, late] = [T1215, T1305].map(index_at);
+    feeds.index = &late;
+    tick(&db, &feeds, NOW + 900);
+    let original = outbox(&db);
+    drop(db);
+
+    let db = file.open(false);
+    feeds.index = &early;
+    tick(&db, &feeds, NOW + 1200);
+    assert_eq!(outbox(&db), original);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 1200), [2, 2, 2, 1]);
+    let current = get(&db, "/v1/current", NOW + 1200).1;
+    assert_eq!(current["events"][0]["id"], feeds.posts.borrow()[0].id);
+}
+
+#[test]
+fn legacy_paired_departure_before_0007_keeps_weekly_separate() {
+    let [early, late] = [T1215, T1305].map(index_at);
+    let [both, moved] = [T1215, T1305].map(|time| {
+        let events = scoped_promises(T1215, time, true);
+        json!({"events":events}).to_string()
+    });
+    for first in [Source::Index, Source::Codex] {
+        let file = StoreFile::new("legacy-pair", first == Source::Codex, true);
+        let db = Sqlite::spawn(&[file.0.to_str().unwrap(), "6"]);
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &early;
+        tick(&db, &feeds, NOW + 300);
+        feeds.codex = &both;
+        tick(&db, &feeds, NOW + 600);
+        feeds.index = &late;
+        tick(&db, &feeds, NOW + 900);
+        feeds.codex = &moved;
+        tick(&db, &feeds, NOW + 1200);
+        assert_eq!(delivery_counts(&db, &feeds, NOW + 1200), [3, 3, 3, 1]);
+        let original = outbox(&db);
+        let history = get(&db, "/v1/events", NOW + 1200).1;
+        let weekly = &history["events"][2]["id"];
+        assert_eq!(active_sources(&db, weekly), ["codex"]);
+        drop(db);
+
+        let db = file.open(false);
+        assert_eq!(outbox(&db), original);
+        assert_eq!(get(&db, "/v1/events", NOW + 1200).1, history);
+        feeds.index = &early;
+        feeds.codex = &both;
+        let now = NOW + 1500;
+        assert_eq!(poll_and_count_pending(&db, &feeds, first, now), 1);
+        tick(&db, &feeds, now);
+        tick(&db, &feeds, now + 300);
+        assert_eq!(
+            delivery_counts(&db, &feeds, now + 300),
+            [4, 4, 4, 1],
+            "{first:?}"
+        );
+        let correction = &get(&db, "/v1/current", now + 300).1["events"][0];
+        assert_eq!(correction["id"], feeds.posts.borrow()[3].id);
+        assert_eq!(correction["effective_at"], T1215);
+        assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+        assert_eq!(active_sources(&db, weekly), ["codex"]);
+        assert_eq!(
+            correction["evidence_urls"],
+            json!([
+                "https://example.org/all",
+                "https://example.org/plan",
+                "https://theresetcompany.ai"
+            ])
+        );
+        let delivered = outbox(&db);
+        assert!(original.iter().all(|row| delivered.contains(row)));
+    }
+}
+
+fn offset_snapshots(all: &str, weekly_first: bool) -> [String; 2] {
+    let events = scoped_promises(EARLY, all, weekly_first);
+    [
+        json!({"events":[events[0]]}).to_string(),
+        json!({"events":events}).to_string(),
+    ]
+}
+
+fn start_offset_case<'a>(
+    db: &Sqlite,
+    early: &'a str,
+    [single, both]: &'a [String; 2],
+    response: u16,
+) -> Fixtures<'a> {
+    let mut feeds = Fixtures::default();
+    tick(db, &feeds, NOW);
+    assert_eq!(delivery_counts(db, &feeds, NOW), [0; 4]);
+    feeds.index = early;
+    tick(db, &feeds, NOW + 300);
+    feeds.codex = single;
+    tick(db, &feeds, NOW + 600);
+    assert_eq!(delivery_counts(db, &feeds, NOW + 600), [1; 4]);
+    feeds.codex = both;
+    feeds.response = response;
+    tick(db, &feeds, NOW + 900);
+    assert_eq!(feeds.posts.borrow().len(), 2);
+    feeds.response = 204;
+    feeds
+}
+
+#[test]
+fn offset_returns_preserve_independent_deliveries() {
+    let [early, late, day] = [EARLY, LATE, "2026-12-29"].map(index_at);
+    let mut failures = Vec::new();
+    for all in [
+        T1230,
+        "2026-12-29T12:20:00Z",
+        "2026-12-29T12:24:59Z",
+        "2026-12-29T12:25:01Z",
+        "2026-12-29T12:15:00Z",
+        T1235,
+    ] {
+        let snapshots = offset_snapshots(all, false);
+        for withdraw in [false, true] {
+            let db = Sqlite::new();
+            let mut feeds = start_offset_case(&db, &early, &snapshots, 204);
+            let original = get(&db, "/v1/events", NOW + 900).1["events"].clone();
+            let mut weekly = Vec::new();
+            let mut now = NOW + 900;
+            for body in [&late, &early, &late, &early] {
+                if withdraw {
+                    feeds.index = &day;
+                    now += 300;
+                    tick(&db, &feeds, now);
+                }
+                feeds.index = body;
+                now += 300;
+                tick(&db, &feeds, now);
+                if body == &early {
+                    weekly.push(active_sources(&db, &original[0]["id"]));
+                }
+                now += 300;
+                tick(&db, &feeds, now);
+            }
+            let counts = delivery_counts(&db, &feeds, now);
+            if counts != [6, 6, 6, 2] || weekly != [["codex"], ["codex"]] {
+                failures.push((all, withdraw, counts, weekly));
+                continue;
+            }
+            assert_eq!(active_sources(&db, &original[1]["id"]), ["codex"]);
+            let history = get(&db, "/v1/events", now).1;
+            assert_eq!(
+                &history["events"].as_array().unwrap()[4..],
+                original.as_array().unwrap()
+            );
+            for i in [0, 2] {
+                let correction = &history["events"][i];
+                assert_eq!(correction["effective_at"], EARLY);
+                assert_eq!(correction["scope"], "all");
+                assert_eq!(correction["id"], feeds.posts.borrow()[5 - i].id);
+                assert_eq!(
+                    correction["evidence_urls"],
+                    json!(["https://example.org/plan", "https://theresetcompany.ai"])
+                );
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "all, withdrawal, [posts, delivered, history, current], weekly support: {failures:?}"
+    );
+}
+
+#[test]
+fn offset_return_ignores_an_unrelated_nearby_all_report() {
+    let [early, late] = [EARLY, LATE].map(index_at);
+    let db = Sqlite::new();
+    // Weekly joined Index first. Only that exact support follows the correction.
+    let snapshots = offset_snapshots(T1230, true);
+    let mut feeds = start_offset_case(&db, &early, &snapshots, 204);
+    let independent = json!(feeds.posts.borrow()[1].id);
+    feeds.index = &late;
+    tick(&db, &feeds, NOW + 1200);
+    feeds.index = &early;
+    tick(&db, &feeds, NOW + 1500);
+    assert_eq!(delivery_counts(&db, &feeds, NOW + 1500), [4, 4, 4, 1]);
+    assert_eq!(active_sources(&db, &independent), ["codex"]);
+    let history = get(&db, "/v1/events", NOW + 1500).1;
+    let correction = &history["events"][0];
+    assert_eq!(active_sources(&db, &correction["id"]), ["codex", "index"]);
+    assert!(
+        correction["evidence_urls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("https://example.org/weekly"))
+    );
+}
+
+#[test]
+fn offset_return_keeps_weekly_retry_after_interrupted_ack() {
+    let [early, late] = [EARLY, LATE].map(index_at);
+    let snapshots = offset_snapshots(T1230, false);
+    let file = StoreFile::new("offset", false, true);
+    let db = Sqlite::spawn(&[file.0.to_str().unwrap(), "7"]);
+    let mut feeds = start_offset_case(&db, &early, &snapshots, 429);
+    let queue = outbox(&db);
+    drop(db);
+    let db = file.open(false);
+    assert_eq!(outbox(&db), queue);
+    feeds.index = &late;
+    tick(&db, &feeds, NOW + 1200);
+    feeds.index = &early;
+    tick(&db, &feeds, NOW + 1500);
+
+    // The receiver sees the retry, but the worker stops before recording the 204.
+    let now = NOW + 1800;
+    assert!(block_on(store::claim(&db, now - 1)).unwrap().is_empty());
+    let retry = block_on(store::claim(&db, now)).unwrap().pop().unwrap();
+    assert_eq!(retry.event_id, feeds.posts.borrow()[1].id);
+    let hook = Webhook::new(URL.into(), KEY.into()).unwrap();
+    block_on(feeds.send(Outbound::Post(URL, hook.sign(&retry, now)))).unwrap();
+    feeds.index = &late;
+    tick(&db, &feeds, now);
+    feeds.index = &early;
+    tick(&db, &feeds, now + 300);
+    let posts = feeds.posts.borrow();
+    let weekly = &posts[1];
+    let sends: Vec<_> = posts.iter().filter(|p| p.id == weekly.id).collect();
+    let row = outbox(&db)
+        .into_iter()
+        .find(|r| r["event_id"] == weekly.id)
+        .unwrap();
+    assert_eq!(
+        row,
+        json!({"event_id":weekly.id,"attempts":3,"outcome":"delivered"})
+    );
+    assert_eq!(sends.len(), 3);
+    assert!(sends.iter().all(|p| p.body == weekly.body));
+    assert_eq!(delivery_counts(&db, &feeds, now + 300), [8, 6, 6, 2]);
 }

@@ -8,6 +8,32 @@ CREATE TABLE index_all_matches (
     PRIMARY KEY (series, effective_at, event_id)
 );
 
+-- Before 0004, departures weren't recorded. Index has one series per
+-- provider, so its own events identify past schedules even on upgrade.
+-- A peer's event time or cumulative evidence cannot establish that.
+INSERT INTO superseded_reports(series, event_id)
+SELECT i.series, e.id FROM reports i JOIN events e ON e.topic=i.topic AND e.source=i.source
+WHERE i.source='index' AND i.topic='["codex","all","reset","announced"]'
+  AND i.event_id<>e.id AND i.effective_at<>e.effective_at
+ON CONFLICT DO NOTHING;
+
+-- Before 0007 the two reports could leave separate keys for the same
+-- schedule and converge on one revision. Recover the all-scope key so an
+-- Index-first return doesn't take the weekly report with it.
+INSERT INTO index_all_matches(series, effective_at, event_id)
+SELECT DISTINCT i.series, prior.effective_at, prior.id
+FROM reports i JOIN reports a ON a.event_id=i.event_id AND a.effective_at=i.effective_at
+JOIN superseded_reports departed ON departed.series=a.series
+JOIN events prior ON prior.id=departed.event_id AND prior.source=a.source AND prior.topic=a.topic
+WHERE i.source='index' AND a.source='codex' AND a.topic=i.topic
+  AND i.topic='["codex","all","reset","announced"]'
+  AND prior.effective_at<>i.effective_at
+  AND EXISTS (
+      SELECT 1 FROM superseded_reports s JOIN events e ON e.id=s.event_id
+      WHERE s.series=i.series AND e.source=i.source AND e.topic=i.topic
+        AND e.effective_at=prior.effective_at
+  );
+
 CREATE TRIGGER leave_index_match BEFORE UPDATE OF effective_at ON reports
 WHEN OLD.effective_at<>NEW.effective_at
  AND OLD.topic='["codex","all","reset","announced"]' BEGIN

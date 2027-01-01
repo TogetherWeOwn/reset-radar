@@ -221,6 +221,12 @@ fn replay(include_index: bool) -> Comparison {
     let (_, history) = get(&db, "/v1/events", NOW + 1200);
     assert_eq!(history["next_cursor"], Value::Null);
     let events: Vec<Event> = serde_json::from_value(history["events"].clone()).unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.evidence_urls.iter().all(|url| url != INDEX_ESTIMATE)),
+        "an Index estimate must never be recorded in event history"
+    );
     let delays = TRUTH.each_ref().map(|truth| {
         events
             .iter()

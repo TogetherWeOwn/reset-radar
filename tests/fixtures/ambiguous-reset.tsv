@@ -1,0 +1,31 @@
+group	observed_hour	effective_hour	label	title
+train-a1	-72	-64	advance_notice	Codex weekly refill arrives tonight
+train-c1	-71	-72	completion	Codex weekly meters are full again today
+train-r1	-70	-57	revised_time	Claude refill moved to the later slot
+train-b1	-69	-69	claimable_credit	Codex spare credits ready to claim
+train-s1	-68	-	speculation	Maybe Codex gets a weekly refill tonight
+train-u1	-67	-	unrelated	Claude weekly coffee meter is a joke
+train-i1	-66	-	insufficient_evidence	Codex weekly meter screenshot without context
+train-a2	-48	-42	advance_notice	Claude refill arrives after supper
+train-c2	-47	-47	completion	Claude session meters are full again
+train-r2	-46	-36	revised_time	Codex refill moved to tomorrow morning
+train-b2	-45	-45	claimable_credit	Claude spare credits ready to redeem today
+train-s2	-44	-	speculation	Claude reset rumor from the coffee queue
+train-u2	-43	-	unrelated	Codex reset the office coffee machine
+train-i2	-42	-	insufficient_evidence	Claude screenshot of a counter without context
+notice	6	18	advance_notice	Codex weekly reset scheduled around supper
+revision	8	20	revised_time	Claude refill moved to the evening slot
+credit	9	9	claimable_credit	Codex spare credits ready to redeem
+speculation	10	-	speculation	Maybe we get a Claude weekly refill
+indirect-dec28	12	11	completion	Codex weekly meters are full again
+indirect-dec28	13	11	completion	Codex weekly meters full again this afternoon
+coffee-joke	14	-	unrelated	Codex reset confirmed for the office coffee machine
+screenshot	15	-	insufficient_evidence	Claude meter screenshot without context
+notice-two	30	41	advance_notice	Claude session refill arrives tomorrow
+completion-two	31	31	completion	Claude session reset confirmed after lunch
+completion-two	32	31	completion	Claude session reset detected after lunch
+revision-two	33	44	revised_time	Codex weekly reset scheduled for the later slot
+credit-two	34	34	claimable_credit	Claude extra credits granted to folks who claim them
+rumor	35	-	speculation	Codex refill rumor from a friend
+meter-joke	36	-	unrelated	Codex weekly meters are full again in my dreams
+vague	37	-	insufficient_evidence	Codex posted a clock emoji

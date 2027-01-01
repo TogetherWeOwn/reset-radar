@@ -207,6 +207,7 @@ pub async fn page(db: &impl Database, current: bool, cursor: i64, limit: usize) 
     })
 }
 
+// Keep in sync with preserve_supported_retry in migration 0003.
 pub const MAX_ATTEMPTS: u8 = 5;
 
 #[derive(Deserialize)]
@@ -217,6 +218,7 @@ pub struct Delivery {
 }
 
 pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
+    // The outbox trigger also applies when the previous Worker runs this update.
     let expire = Statement {
         sql: "UPDATE outbox SET outcome='failed'
               WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR NOT EXISTS (
@@ -224,10 +226,20 @@ pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
               ))",
         args: vec![json!(now), json!(MAX_ATTEMPTS)],
     };
+    // Another run may be fetching this tick's Index snapshot. Wait for it
+    // before leasing fresh scoped resets that it could join into one alert.
     let lease = Statement {
         sql: "UPDATE outbox SET attempts=attempts+1, due_at=?1+120
               WHERE event_id IN (SELECT event_id FROM outbox
-                   WHERE outcome IS NULL AND due_at<=?1 ORDER BY due_at,event_id LIMIT 4)
+                   WHERE outcome IS NULL AND due_at<=?1 AND NOT (
+                       attempts=0 AND due_at / 300=CAST(?1 AS INTEGER) / 300 AND EXISTS (
+                           SELECT 1 FROM sources, events
+                           WHERE name='index' AND attempted_at / 300=CAST(?1 AS INTEGER) / 300
+                             AND attempted_at>max(coalesce(succeeded_at, 0), coalesce(failed_at, 0))
+                             AND events.id=outbox.event_id AND body->>'kind'='reset'
+                             AND body->>'status'='announced' AND body->>'scope'<>'all'
+                       )
+                   ) ORDER BY due_at,event_id LIMIT 4)
               RETURNING event_id, attempts, (SELECT body FROM events WHERE id=outbox.event_id) AS body",
         args: vec![json!(now)],
     };

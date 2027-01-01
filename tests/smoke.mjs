@@ -25,6 +25,7 @@ globalThis.addEventListener = () => {};
 const db = new DatabaseSync(":memory:");
 db.exec(read("migrations/0001_radar.sql"));
 db.exec(read("migrations/0002_index.sql"));
+db.exec(read("migrations/0003_index_alerts.sql"));
 class D1Database {
   prepare(sql) {
     const statement = db.prepare(sql);

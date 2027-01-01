@@ -60,6 +60,8 @@ New first-party adapters can add a fixed source to `src/lib.rs`, seed its row in
 
 One optional operator endpoint receives JSON by HTTPS POST. The first successful poll of each source imports history silently. If an active source reports the same new change in that five-minute window, it still triggers one alert. Predictions, repeats, and reports imported while the webhook is disabled create no deliveries. D1 updates the event, outbox, and source checkpoint in one transaction.
 
+An Index promise can return to an existing event if another feed still supports it. When an Index `all` report and a scoped report for the same provider cite the same announcement post and exact reset time, they share one alert. Either report can keep that delivery eligible for retries while it stays active. `/v1/current` preserves each reported scope.
+
 The payload contains the event fields above except `evidence_urls`. The Worker sends no upstream prose, account data, source IDs, or secrets in the body.
 
 | Header | Value |

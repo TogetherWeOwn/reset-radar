@@ -222,11 +222,7 @@ pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
               WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR (
                   NOT EXISTS (SELECT 1 FROM reports WHERE event_id=outbox.event_id AND active=1)
                   AND NOT EXISTS (
-                      SELECT 1 FROM cross_scope_support AS support
-                      WHERE support.event_id=outbox.event_id AND support.url=outbox.post_url
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM index_delivery_support AS support
+                      SELECT 1 FROM delivery_support AS support
                       WHERE support.event_id=outbox.event_id
                   )
               ))",

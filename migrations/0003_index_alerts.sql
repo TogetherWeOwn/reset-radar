@@ -28,7 +28,8 @@ WHERE event_id IN (
 -- Use that window only to find candidates, then require an exact promise.
 CREATE VIEW cross_scope_support AS
 SELECT event.id AS event_id, other.id AS counterpart_id, counterpart.post_url AS url,
-       counterpart.effective_at, counterpart.source AS counterpart_source
+       counterpart.effective_at, counterpart.source AS counterpart_source,
+       counterpart.series AS counterpart_series
 FROM events AS event
 JOIN events AS other ON other.effective_at BETWEEN event.effective_at - 1200 AND event.effective_at + 1200
   AND other.body->>'provider'=event.body->>'provider'
@@ -50,8 +51,9 @@ WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
   );
 
 -- A returning Index report can support an earlier delivery for the exact promise.
-CREATE VIEW index_delivery_support AS
-SELECT delivery.event_id, report.event_id AS index_event_id, report.post_url AS url, delivery.outcome
+CREATE VIEW delivery_support AS
+SELECT delivery.event_id, delivery.outcome, report.series AS counterpart_series,
+       report.source AS counterpart_source
 FROM reports AS report
 JOIN events AS current ON current.id=report.event_id
 JOIN events AS earlier ON earlier.topic=current.topic AND earlier.effective_at=report.effective_at
@@ -59,13 +61,14 @@ JOIN outbox AS delivery ON delivery.event_id=earlier.id AND delivery.post_url=re
 WHERE report.source='index' AND report.active=1
   AND report.post_url NOT IN (SELECT url FROM source_urls)
 UNION ALL
--- A scoped report can move away before Index returns. Look from the pending
--- delivery toward the live Index report, just as the retry check does.
-SELECT delivery.event_id, support.counterpart_id, support.url, delivery.outcome
+-- Look from the delivery toward its live support in either direction, even
+-- when the original report has withdrawn or moved. A live Index report also
+-- links later scopes to a completed delivery for the same promise.
+SELECT delivery.event_id, delivery.outcome, support.counterpart_series, support.counterpart_source
 FROM outbox AS delivery
 JOIN cross_scope_support AS support
   ON support.event_id=delivery.event_id AND support.url=delivery.post_url
-WHERE delivery.outcome IS NULL AND support.counterpart_source='index';
+WHERE delivery.outcome IS NULL OR (delivery.outcome='delivered' AND support.counterpart_source='index');
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT INTO reports(series, source, effective_at, predicted, event_id)
@@ -109,9 +112,8 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     WHERE series = NEW.series AND NEW.notify AND body->>'status' <> 'predicted'
       AND unixepoch(body->>'observed_at') / 300 = CAST(NEW.now AS INTEGER) / 300
       AND NOT EXISTS (
-          SELECT 1 FROM index_delivery_support AS prior
-          WHERE NEW.source='index' AND prior.index_event_id=reports.event_id
-            AND prior.url=reports.post_url AND prior.outcome IS NULL
+          SELECT 1 FROM delivery_support AS prior
+          WHERE prior.counterpart_series=NEW.series AND prior.outcome IS NULL
       )
       AND NOT EXISTS (
           SELECT 1 FROM cross_scope_support AS support
@@ -120,9 +122,9 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
             AND (
                 EXISTS (SELECT 1 FROM outbox WHERE event_id=support.counterpart_id AND post_url=support.url)
                 OR EXISTS (
-                    SELECT 1 FROM index_delivery_support AS prior
-                    WHERE prior.url=support.url AND prior.index_event_id=CASE
-                        WHEN NEW.source='index' THEN reports.event_id ELSE support.counterpart_id
+                    SELECT 1 FROM delivery_support AS prior
+                    WHERE prior.counterpart_source='index' AND prior.counterpart_series=CASE
+                        WHEN NEW.source='index' THEN NEW.series ELSE support.counterpart_series
                     END
                 )
             )

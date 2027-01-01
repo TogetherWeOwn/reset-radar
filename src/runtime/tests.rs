@@ -1037,6 +1037,87 @@ fn index_alert_deduplicates_all_codex_scopes() {
 }
 
 #[test]
+fn index_alert_shared_delivery_after_withdrawal() {
+    let plan = index_promise().to_string();
+    let mut counts = Vec::new();
+    for first in [None, Some(Source::Index), Some(Source::Codex)] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &plan;
+        feeds.response = 429;
+        tick(&db, &feeds, NOW + 300);
+        let original = db.outbox();
+        assert_eq!(original.len(), 1);
+        assert!(original[0]["outcome"].is_null());
+
+        feeds.index = INDEX;
+        feeds.response = 204;
+        let mut now = NOW + 600;
+        if first.is_none() {
+            tick(&db, &feeds, now);
+            now += 300;
+        }
+        feeds.codex = WEEKLY_INDEX_PROMISE;
+        if let Some(source) = first {
+            block_on(poll(&db, &feeds, source, now, true)).unwrap();
+        }
+        tick(&db, &feeds, now);
+        let current = get(&db, "/v1/current", now).1;
+        assert_eq!(current["events"].as_array().unwrap().len(), 1);
+        assert_eq!(current["events"][0]["scope"], "weekly");
+        let unchanged = db.outbox() == original;
+        let early_attempts = feeds.posts.borrow().len();
+
+        tick(&db, &feeds, NOW + 1200);
+        let posts = feeds.posts.borrow();
+        let retry = posts.last().unwrap();
+        assert_eq!(posts[0].id, retry.id);
+        assert_eq!(posts[0].body, retry.body);
+        let delivered = db
+            .outbox()
+            .iter()
+            .filter(|row| row["outcome"] == "delivered")
+            .count();
+        counts.push((unchanged, early_attempts, posts.len(), delivered));
+    }
+    assert_eq!(
+        counts,
+        [(true, 1, 2, 1); 3],
+        "(original queue, early attempts, total attempts, deliveries)"
+    );
+}
+
+#[test]
+fn index_alert_shared_delivery_from_weekly_covers_session() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    tick(&db, &feeds, NOW + 300);
+    let original = db.outbox();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0]["outcome"], "delivered");
+
+    feeds.index = &plan;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(db.outbox(), original);
+    let mut snapshot: Value = serde_json::from_str(WEEKLY_INDEX_PROMISE).unwrap();
+    let mut session = snapshot["events"][0].clone();
+    session["id"] = json!("session");
+    session["scope"] = json!("session");
+    snapshot["events"].as_array_mut().unwrap().push(session);
+    let snapshot = snapshot.to_string();
+    feeds.codex = &snapshot;
+    tick(&db, &feeds, NOW + 900);
+    let current = get(&db, "/v1/current", NOW + 900).1;
+    assert_eq!(current["events"].as_array().unwrap().len(), 3);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+    assert_eq!(db.outbox(), original);
+}
+
+#[test]
 fn index_alert_retries_after_withdrawal_with_cross_scope_support() {
     let db = Sqlite::new();
     let plan = index_promise().to_string();

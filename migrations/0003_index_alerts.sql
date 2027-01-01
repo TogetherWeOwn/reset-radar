@@ -24,28 +24,31 @@ WHERE event_id IN (
 );
 
 -- A scoped report can support an Index alert for the same provider, time, and post.
+-- The Index report's time may differ from the all-scope event it joined.
 CREATE VIEW cross_scope_support AS
-SELECT event.id AS event_id, other.id AS counterpart_id, counterpart.post_url AS url
+SELECT event.id AS event_id, other.id AS counterpart_id, counterpart.post_url AS url,
+       counterpart.effective_at
 FROM events AS event
-JOIN events AS other ON other.effective_at=event.effective_at
+JOIN events AS other ON other.effective_at BETWEEN event.effective_at - 600 AND event.effective_at + 600
   AND other.body->>'provider'=event.body->>'provider'
 JOIN reports AS counterpart ON counterpart.event_id=other.id AND counterpart.active=1
-  AND counterpart.effective_at=event.effective_at
+  AND counterpart.effective_at=CASE WHEN event.body->>'scope'='all'
+      THEN other.effective_at ELSE event.effective_at END
 WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
   AND other.body->>'kind'='reset' AND other.body->>'status'='announced'
   AND counterpart.post_url NOT IN (SELECT url FROM source_urls)
   AND (
       (event.body->>'scope'='all' AND other.body->>'scope'<>'all' AND counterpart.source<>'index'
-       AND (event.source='index' OR EXISTS (
+       AND ((event.source='index' AND event.effective_at=counterpart.effective_at) OR EXISTS (
            SELECT 1 FROM reports WHERE event_id=event.id AND source='index'
-             AND effective_at=event.effective_at
+             AND effective_at=counterpart.effective_at
        )))
       OR (event.body->>'scope'<>'all' AND other.body->>'scope'='all' AND counterpart.source='index')
   );
 
 -- A returning Index report can support an earlier delivery for the exact promise.
 CREATE VIEW index_delivery_support AS
-SELECT delivery.event_id, report.event_id AS index_event_id, report.post_url AS url
+SELECT delivery.event_id, report.event_id AS index_event_id, report.post_url AS url, delivery.outcome
 FROM reports AS report
 JOIN events AS current ON current.id=report.event_id
 JOIN events AS earlier ON earlier.topic=current.topic AND earlier.effective_at=report.effective_at
@@ -95,8 +98,13 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     WHERE series = NEW.series AND NEW.notify AND body->>'status' <> 'predicted'
       AND unixepoch(body->>'observed_at') / 300 = CAST(NEW.now AS INTEGER) / 300
       AND NOT EXISTS (
+          SELECT 1 FROM index_delivery_support AS prior
+          WHERE NEW.source='index' AND prior.index_event_id=reports.event_id
+            AND prior.url=reports.post_url AND prior.outcome IS NULL
+      )
+      AND NOT EXISTS (
           SELECT 1 FROM cross_scope_support AS support
-          WHERE support.event_id=reports.event_id AND events.effective_at=NEW.effective_at
+          WHERE support.event_id=reports.event_id AND support.effective_at=NEW.effective_at
             AND support.url=NEW.urls->>0
             AND (
                 EXISTS (SELECT 1 FROM outbox WHERE event_id=support.counterpart_id AND post_url=support.url)

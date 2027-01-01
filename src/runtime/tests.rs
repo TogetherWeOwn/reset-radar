@@ -1475,6 +1475,135 @@ fn index_alert_reappearance_deduplicates_a_later_session_report() {
 }
 
 #[test]
+fn index_alert_reuses_due_retry_when_weekly_promise_moves_before_reappearance() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.index = &plan;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 300);
+    let original = db.outbox();
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["outcome"].is_null());
+    assert_eq!(feeds.posts.borrow().len(), 1);
+
+    feeds.index = INDEX;
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    tick(&db, &feeds, NOW + 600);
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(db.outbox(), original);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+
+    let revised = WEEKLY_INDEX_PROMISE.replace("2026-12-29", "2026-12-30");
+    feeds.codex = &revised;
+    feeds.index = &plan;
+    feeds.response = 204;
+    let now = NOW + 1200;
+    block_on(poll(&db, &feeds, Source::Codex, now, true)).unwrap();
+    let before_return = db.outbox();
+    assert_eq!(before_return.len(), 2);
+    block_on(poll(&db, &feeds, Source::Index, now, true)).unwrap();
+    let after_return = db.outbox();
+    tick(&db, &feeds, now);
+
+    let posts = feeds.posts.borrow();
+    let outbox = db.outbox();
+    assert_eq!(
+        (after_return.len(), outbox.len(), posts.len()),
+        (2, 2, 3),
+        "(queued after return, final outbox rows, total sends)"
+    );
+    assert_eq!(after_return, before_return);
+    for row in &outbox {
+        assert_eq!(row["outcome"], "delivered");
+    }
+    let attempts: Vec<_> = posts.iter().filter(|post| post.id == posts[0].id).collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1].body, attempts[0].body);
+}
+
+#[test]
+fn index_alert_reappearance_uses_report_time_for_a_later_session() {
+    let plan = index_promise().to_string();
+    let all = json!({"id": "all", "type": "announcement",
+        "effective_at": "2026-12-28T23:55:00Z", "url": "https://example.org/plan"});
+    let codex = json!({"events": [&all]}).to_string();
+    let mut counts = Vec::new();
+    for (time, post) in [
+        ("2026-12-29T00:00:00Z", "plan"),
+        ("2026-12-28T23:55:00Z", "plan"),
+        ("2026-12-29T00:00:00Z", "other"),
+    ] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.codex = &codex;
+        tick(&db, &feeds, NOW + 300);
+        let original = db.outbox();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0]["outcome"], "delivered");
+
+        feeds.index = &plan;
+        tick(&db, &feeds, NOW + 600);
+        feeds.index = INDEX;
+        tick(&db, &feeds, NOW + 900);
+        feeds.index = &plan;
+        tick(&db, &feeds, NOW + 1200);
+        assert_eq!(db.outbox(), original);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+        let report = db
+            .query::<Value>(json!([{
+                "sql": "SELECT events.id, events.effective_at AS event_time,
+                           reports.effective_at AS report_time FROM reports
+                    JOIN events ON events.id=reports.event_id
+                    WHERE reports.source='index' AND reports.active=1",
+                "args": []
+            }]))
+            .unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0]["id"], original[0]["event_id"]);
+        assert_eq!(
+            report[0]["event_time"].as_i64().unwrap() + 300,
+            report[0]["report_time"]
+        );
+
+        let snapshot = json!({"events": [&all, {
+            "id": "session", "scope": "session", "type": "announcement",
+            "effective_at": time, "url": format!("https://example.org/{post}")
+        }]})
+        .to_string();
+        feeds.codex = &snapshot;
+        let now = NOW + 1500;
+        block_on(poll(&db, &feeds, Source::Codex, now, true)).unwrap();
+        let queued = db
+            .outbox()
+            .iter()
+            .filter(|row| row["outcome"].is_null())
+            .count();
+        tick(&db, &feeds, now);
+        let current = get(&db, "/v1/current", now).1;
+        assert_eq!(current["events"].as_array().unwrap().len(), 2);
+        counts.push((
+            time,
+            post,
+            queued,
+            db.outbox().len(),
+            feeds.posts.borrow().len(),
+        ));
+    }
+    assert_eq!(
+        counts,
+        [
+            ("2026-12-29T00:00:00Z", "plan", 0, 1, 1),
+            ("2026-12-28T23:55:00Z", "plan", 1, 2, 2),
+            ("2026-12-29T00:00:00Z", "other", 1, 2, 2),
+        ],
+        "(session time, post, pending, outbox rows, total sends)"
+    );
+}
+
+#[test]
 fn index_alert_upgrade_recovers_post_when_index_joined_a_codex_event() {
     let db = Sqlite::open(true);
     let plan = index_promise().to_string();

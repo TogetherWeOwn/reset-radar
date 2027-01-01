@@ -24,16 +24,15 @@ WHERE event_id IN (
 );
 
 -- A scoped report can support an Index alert for the same provider, time, and post.
--- The Index report's time may differ from the all-scope event it joined.
+-- Both reports can be up to ten minutes from their respective event times.
+-- Use that window only to find candidates, then require an exact promise.
 CREATE VIEW cross_scope_support AS
 SELECT event.id AS event_id, other.id AS counterpart_id, counterpart.post_url AS url,
-       counterpart.effective_at
+       counterpart.effective_at, counterpart.source AS counterpart_source
 FROM events AS event
-JOIN events AS other ON other.effective_at BETWEEN event.effective_at - 600 AND event.effective_at + 600
+JOIN events AS other ON other.effective_at BETWEEN event.effective_at - 1200 AND event.effective_at + 1200
   AND other.body->>'provider'=event.body->>'provider'
 JOIN reports AS counterpart ON counterpart.event_id=other.id AND counterpart.active=1
-  AND counterpart.effective_at=CASE WHEN event.body->>'scope'='all'
-      THEN other.effective_at ELSE event.effective_at END
 WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
   AND other.body->>'kind'='reset' AND other.body->>'status'='announced'
   AND counterpart.post_url NOT IN (SELECT url FROM source_urls)
@@ -41,9 +40,13 @@ WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
       (event.body->>'scope'='all' AND other.body->>'scope'<>'all' AND counterpart.source<>'index'
        AND ((event.source='index' AND event.effective_at=counterpart.effective_at) OR EXISTS (
            SELECT 1 FROM reports WHERE event_id=event.id AND source='index'
-             AND effective_at=counterpart.effective_at
+             AND effective_at=counterpart.effective_at AND post_url=counterpart.post_url
        )))
-      OR (event.body->>'scope'<>'all' AND other.body->>'scope'='all' AND counterpart.source='index')
+      OR (event.body->>'scope'<>'all' AND other.body->>'scope'='all' AND counterpart.source='index'
+          AND (event.effective_at=counterpart.effective_at OR EXISTS (
+              SELECT 1 FROM reports WHERE event_id=event.id AND active=1
+                AND effective_at=counterpart.effective_at AND post_url=counterpart.post_url
+          )))
   );
 
 -- A returning Index report can support an earlier delivery for the exact promise.
@@ -54,7 +57,15 @@ JOIN events AS current ON current.id=report.event_id
 JOIN events AS earlier ON earlier.topic=current.topic AND earlier.effective_at=report.effective_at
 JOIN outbox AS delivery ON delivery.event_id=earlier.id AND delivery.post_url=report.post_url
 WHERE report.source='index' AND report.active=1
-  AND report.post_url NOT IN (SELECT url FROM source_urls);
+  AND report.post_url NOT IN (SELECT url FROM source_urls)
+UNION ALL
+-- A scoped report can move away before Index returns. Look from the pending
+-- delivery toward the live Index report, just as the retry check does.
+SELECT delivery.event_id, support.counterpart_id, support.url, delivery.outcome
+FROM outbox AS delivery
+JOIN cross_scope_support AS support
+  ON support.event_id=delivery.event_id AND support.url=delivery.post_url
+WHERE delivery.outcome IS NULL AND support.counterpart_source='index';
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT INTO reports(series, source, effective_at, predicted, event_id)

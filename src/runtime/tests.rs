@@ -1195,6 +1195,65 @@ fn index_alert_for_a_shared_weekly_promise_is_sent_once() {
 }
 
 #[test]
+fn index_alert_exact_match_reuses_pending_weekly_retry() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let revised = WEEKLY_INDEX_PROMISE.replace("2026-12-29", "2026-12-30");
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 300);
+    let original = db.outbox();
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["outcome"].is_null());
+
+    feeds.index = &plan;
+    tick(&db, &feeds, NOW + 600);
+    feeds.index = INDEX;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(db.outbox(), original);
+
+    feeds.codex = &revised;
+    feeds.response = 204;
+    let now = NOW + 1200;
+    block_on(poll(&db, &feeds, Source::Codex, now, true)).unwrap();
+    let pending = db.outbox();
+    assert_eq!(pending.len(), 2);
+    feeds.index = &plan;
+    block_on(poll(&db, &feeds, Source::Index, now, true)).unwrap();
+    let after_return = db.outbox();
+    tick(&db, &feeds, now);
+
+    let posts = feeds.posts.borrow();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(after_return, pending);
+    let retries: Vec<_> = posts.iter().filter(|post| post.id == posts[0].id).collect();
+    assert_eq!(retries.len(), 2);
+    assert_eq!(retries[0].body, retries[1].body);
+    assert!(db.outbox().iter().all(|row| row["outcome"] == "delivered"));
+}
+
+#[test]
+fn index_alert_exact_match_uses_linked_weekly_report_time() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.tracker = "<rss><channel><item><title>Codex weekly reset scheduled</title><link>https://example.org/plan</link><guid>plan</guid><pubDate>2026-12-28T23:55:00Z</pubDate></item></channel></rss>";
+    tick(&db, &feeds, NOW + 300);
+    let original = db.outbox();
+    assert_eq!(original.len(), 1);
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(db.outbox(), original);
+    feeds.index = &plan;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+    assert_eq!(db.outbox(), original);
+}
+
+#[test]
 fn index_alert_keeps_distinct_weekly_promises() {
     let plan = index_promise().to_string();
     for (time, post) in [

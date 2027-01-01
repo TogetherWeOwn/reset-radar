@@ -29,13 +29,16 @@ WHERE event_id IN (SELECT event_id FROM legacy_announcement_posts);
 UPDATE reports SET post_url=(
     SELECT url FROM legacy_announcement_posts WHERE event_id=reports.event_id
 )
-WHERE source='index' AND active=1;
+WHERE active=1;
 DROP VIEW legacy_announcement_posts;
 
 -- Ask for a full response when the legacy evidence cannot identify the post.
 UPDATE sources SET etag=NULL
-WHERE name='index' AND EXISTS (
-    SELECT 1 FROM reports WHERE source='index' AND active=1 AND post_url IS NULL
+WHERE EXISTS (
+    SELECT 1 FROM reports
+    JOIN events ON events.id=reports.event_id
+    WHERE reports.source=sources.name AND reports.active=1 AND reports.post_url IS NULL
+      AND events.body->>'kind'='reset' AND events.body->>'status'='announced'
 );
 
 -- A scoped report can support an Index alert for the same provider, time, and post.

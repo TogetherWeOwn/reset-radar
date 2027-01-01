@@ -284,3 +284,64 @@ fn legacy_claim_preserves_pending_retry_supported_by_another_scope() {
         "(legacy expiration preserved the retry, total POSTs, final outcome)"
     );
 }
+
+#[test]
+fn upgrade_backfills_codex_post_url_and_preserves_retry_during_codex_outage() {
+    let db = Sqlite::open(true);
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    for source in [Source::Index, Source::Codex] {
+        block_on(poll(&db, &feeds, source, NOW, true)).unwrap();
+    }
+    feeds.index = &plan;
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    for source in [Source::Index, Source::Codex] {
+        block_on(poll(&db, &feeds, source, NOW + 300, true)).unwrap();
+    }
+    // Leave only the Index alert queued for retry before applying migration 0003.
+    let retry_at = NOW + 900;
+    let pending = db
+        .query::<Value>(json!([
+            {
+                "sql": "DELETE FROM outbox WHERE event_id IN (SELECT id FROM events WHERE source<>'index')",
+                "args": []
+            },
+            {
+                "sql": "UPDATE outbox SET attempts=1, due_at=?1, outcome=NULL RETURNING event_id, outcome, attempts, due_at",
+                "args": [retry_at]
+            }
+        ]))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    db.query::<Value>("upgrade_index_alerts").unwrap();
+
+    let codex_report = db
+        .query::<Value>(json!([{
+            "sql": "SELECT post_url FROM reports WHERE source='codex' AND active=1",
+            "args": []
+        }]))
+        .unwrap();
+    assert_eq!(
+        codex_report,
+        vec![json!({"post_url": "https://example.org/plan"})]
+    );
+
+    // Index withdraws the alert while Codex suffers an outage before the retry deadline.
+    feeds.index = INDEX;
+    feeds.codex = "outage";
+    tick(&db, &feeds, NOW + 600);
+    // Replay legacy expiration and then deliver the retry on the upgraded Worker.
+    db.query::<Value>(json!([{
+        "sql": "UPDATE outbox SET outcome='failed'
+          WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR NOT EXISTS (
+             SELECT 1 FROM reports WHERE event_id=outbox.event_id AND active=1
+          ))",
+        "args": [retry_at, store::MAX_ATTEMPTS]
+    }]))
+    .unwrap();
+    tick(&db, &feeds, retry_at);
+    let final_outbox = db.outbox();
+    assert_eq!(final_outbox.len(), 1);
+    assert_eq!(final_outbox[0]["outcome"], "delivered");
+    assert_eq!(feeds.posts.borrow().len(), 1);
+}

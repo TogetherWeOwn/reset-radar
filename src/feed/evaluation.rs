@@ -216,6 +216,14 @@ fn synthetic_reset_evaluation() {
     println!("Rules: {baseline:?}\nRules + classifier: {augmented:?}");
     let indirect = holdout["indirect-dec28"][0];
     assert!(!rule_selects(&indirect), "rules-only control");
+    assert_eq!(baseline.missed_resets, 3);
+    assert_eq!(baseline.missed_credits, 1);
+    assert_eq!(baseline.false_positive_groups, 1);
+    assert_eq!(baseline.duplicate_candidates, 1);
+    assert_eq!(augmented.missed_resets, 0);
+    assert_eq!(augmented.missed_credits, 0);
+    assert_eq!(augmented.false_positive_groups, 2);
+    assert_eq!(augmented.duplicate_candidates, 2);
     assert_eq!(
         augmented.lead_hours.get("indirect-dec28"),
         Some(&-1),

@@ -10,6 +10,8 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
 };
 
+mod index_comparison;
+
 const NOW: i64 = 1798459500;
 const CODEX: &str = include_str!("../../tests/fixtures/codex.json");
 const TRACKER: &str = include_str!("../../tests/fixtures/tracker.xml");

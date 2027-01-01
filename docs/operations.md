@@ -30,7 +30,7 @@ The smoke test loads the built Worker in Node. It substitutes in-memory SQLite f
 
 Install Wrangler 4. Leave the placeholder database ID in `wrangler.toml` for local use. Keep both webhook secrets unset to avoid sending alerts.
 
-Apply the migrations in order. Wrangler skips migrations it has already applied. `migrations/0002_index.sql` adds the `index` source and stores its ETag and polling interval. `migrations/0003_index_alerts.sql` replaces the report trigger and preserves existing events, reports, and delivery records. It recovers legacy delivery posts when the event's only evidence link besides Index attribution is a post. Existing reports gain a post for cross-scope matching when the feed reports them again.
+Apply the migrations in order. Wrangler skips migrations it has already applied. `migrations/0002_index.sql` adds the `index` source and stores its ETag and polling interval. `migrations/0003_index_alerts.sql` replaces the report trigger and preserves existing events, reports, and delivery records. It recovers the post for legacy deliveries and active Index reports when the event has a single evidence link besides Index attribution and that link identifies a post. If an active Index report has ambiguous evidence, the migration clears the Index ETag so the next due poll requests a full snapshot.
 
 ```sh
 npx wrangler d1 migrations apply reset-radar --local
@@ -66,7 +66,7 @@ SELECT event_id, attempts FROM outbox WHERE outcome = 'failed';
 
 ## Roll back
 
-1. Pause the Cron Trigger in Cloudflare. Disable the webhook if deliveries must stop. Allow in-flight requests to finish.
-2. Restore the previous Worker version from the deployment history. For a first installation, leave the trigger disabled.
-3. Keep the additive D1 tables and their deduplication records. A Worker rollback does not revert D1. If a database restore is necessary, review writes since the bookmark first. Restoring an older outbox can replay acknowledged alerts.
-4. Verify health and event reads on the restored version if it supports them. Confirm the receiver still deduplicates by event ID before resuming the trigger.
+1. Pause the Cron Trigger in Cloudflare and allow in-flight requests to finish. Record the pending outbox rows with the query above.
+2. Restore the previous Worker version from the deployment history and keep the current D1 database, including migration 0003 and its triggers. The outbox trigger protects a pending retry when an active report for the same promise supports it under another scope, even when the previous Worker runs its expiration query. A supported retry keeps its event ID, body, due time, and attempt count until its next claim. The five-attempt limit and terminal responses still apply.
+3. If you also need a D1 restore, keep the Cron Trigger paused and disable webhook delivery while reconciling with the current outbox. A restore can lose retries queued since the bookmark and replay alerts acknowledged since then. Reapply migration 0003 if the bookmark predates it. Confirm that the restored state retains each supported pending delivery and its attempt count and due time, and reconcile acknowledged event IDs with the receiver before resuming.
+4. Verify health and event reads on the restored version if it supports them. Confirm the receiver still deduplicates by event ID before resuming the trigger. For a first installation, leave the trigger disabled.

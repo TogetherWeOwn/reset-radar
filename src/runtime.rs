@@ -134,7 +134,7 @@ async fn poll(
     let etag = reply.etag.as_deref().filter(|_| source == Source::Index);
     let (feed, etag) = match reply.status {
         200 if let Ok(feed) = feed::parse(source, &reply.body, observed) => (feed, etag),
-        304 if source == Source::Index => (
+        304 if source == Source::Index && claim.etag.is_some() => (
             feed::Feed {
                 check_again_after: claim.check_again_after,
                 ..Default::default()

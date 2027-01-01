@@ -12,15 +12,30 @@ SELECT column1 AS url FROM (VALUES
     ('https://www.clauderesets.com/feed.xml'), ('https://musecode-resets.com/rss/resets.xml')
 );
 
--- Legacy evidence is per event. Recover a delivery post only when one link
--- remains after removing Index attribution. Reports gain posts on their next poll.
+-- Legacy evidence is per event. Use it only when one link remains after
+-- removing Index attribution, so a conditional poll can retain the post.
+CREATE VIEW legacy_announcement_posts AS
+SELECT evidence.event_id, min(url) AS url
+FROM events JOIN evidence ON evidence.event_id=events.id
+WHERE body->>'kind'='reset' AND body->>'status'='announced'
+  AND url<>'https://theresetcompany.ai'
+GROUP BY evidence.event_id
+HAVING count(*)=1 AND min(url) NOT IN (SELECT url FROM source_urls);
+
 UPDATE outbox SET post_url=(
-    SELECT min(url) FROM evidence
-    WHERE evidence.event_id=outbox.event_id AND url<>'https://theresetcompany.ai'
-    HAVING count(*)=1 AND min(url) NOT IN (SELECT url FROM source_urls)
+    SELECT url FROM legacy_announcement_posts WHERE event_id=outbox.event_id
 )
-WHERE event_id IN (
-    SELECT id FROM events WHERE body->>'kind'='reset' AND body->>'status'='announced'
+WHERE event_id IN (SELECT event_id FROM legacy_announcement_posts);
+UPDATE reports SET post_url=(
+    SELECT url FROM legacy_announcement_posts WHERE event_id=reports.event_id
+)
+WHERE source='index' AND active=1;
+DROP VIEW legacy_announcement_posts;
+
+-- Ask for a full response when the legacy evidence cannot identify the post.
+UPDATE sources SET etag=NULL
+WHERE name='index' AND EXISTS (
+    SELECT 1 FROM reports WHERE source='index' AND active=1 AND post_url IS NULL
 );
 
 -- A scoped report can support an Index alert for the same provider, time, and post.
@@ -61,14 +76,24 @@ JOIN outbox AS delivery ON delivery.event_id=earlier.id AND delivery.post_url=re
 WHERE report.source='index' AND report.active=1
   AND report.post_url NOT IN (SELECT url FROM source_urls)
 UNION ALL
--- Look from the delivery toward its live support in either direction, even
--- when the original report has withdrawn or moved. A live Index report also
--- links later scopes to a completed delivery for the same promise.
+-- Look from the delivery toward its live support even when the report that
+-- queued it has withdrawn. A completed delivery still covers the exact promise.
 SELECT delivery.event_id, delivery.outcome, support.counterpart_series, support.counterpart_source
 FROM outbox AS delivery
 JOIN cross_scope_support AS support
   ON support.event_id=delivery.event_id AND support.url=delivery.post_url
-WHERE delivery.outcome IS NULL OR (delivery.outcome='delivered' AND support.counterpart_source='index');
+WHERE delivery.outcome IS NULL OR delivery.outcome='delivered';
+
+-- The previous Worker expires jobs without checking cross-scope support.
+-- Expiration leaves due_at intact, while a terminal POST response clears it.
+-- Keep the attempt limit in sync with store::MAX_ATTEMPTS.
+CREATE TRIGGER preserve_supported_retry BEFORE UPDATE OF outcome ON outbox
+WHEN OLD.outcome IS NULL AND NEW.outcome='failed'
+  AND NEW.due_at=OLD.due_at AND OLD.attempts<5
+  AND EXISTS (SELECT 1 FROM delivery_support WHERE event_id=OLD.event_id)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT INTO reports(series, source, effective_at, predicted, event_id)
@@ -113,7 +138,8 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
       AND unixepoch(body->>'observed_at') / 300 = CAST(NEW.now AS INTEGER) / 300
       AND NOT EXISTS (
           SELECT 1 FROM delivery_support AS prior
-          WHERE prior.counterpart_series=NEW.series AND prior.outcome IS NULL
+          WHERE prior.counterpart_series=NEW.series
+            AND (prior.outcome IS NULL OR (NEW.source<>'index' AND prior.outcome='delivered'))
       )
       AND NOT EXISTS (
           SELECT 1 FROM cross_scope_support AS support
@@ -128,6 +154,27 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
                     END
                 )
             )
+      );
+
+    -- Codex can commit both scoped candidates before Index establishes their
+    -- shared promise. Keep the oldest delivery, preferring any already attempted
+    -- or queued in an earlier tick. Only coalesce untouched jobs from this tick.
+    DELETE FROM outbox
+    WHERE NEW.source='index' AND outcome IS NULL AND attempts=0
+      AND due_at / 300=CAST(NEW.now AS INTEGER) / 300
+      AND event_id IN (
+          SELECT DISTINCT delivery.event_id
+          FROM cross_scope_support AS support
+          JOIN outbox AS delivery ON delivery.event_id=support.counterpart_id
+            AND delivery.post_url=support.url
+          JOIN events AS counterpart ON counterpart.id=delivery.event_id
+          WHERE support.event_id=(SELECT event_id FROM reports WHERE series=NEW.series)
+            AND support.effective_at=NEW.effective_at AND support.url=NEW.urls->>0
+            AND (delivery.outcome IS NULL OR delivery.outcome='delivered')
+          ORDER BY (delivery.outcome IS NULL AND delivery.attempts=0
+                    AND delivery.due_at / 300=CAST(NEW.now AS INTEGER) / 300),
+                   counterpart.seq
+          LIMIT -1 OFFSET 1
       );
 
     INSERT OR IGNORE INTO evidence(event_id, url)

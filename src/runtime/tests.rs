@@ -10,6 +10,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
 };
 
+mod index_alert_review;
 mod index_comparison;
 
 const NOW: i64 = 1798459500;

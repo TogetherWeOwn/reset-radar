@@ -9,6 +9,7 @@ db.row_factory = sqlite3.Row
 db.execute("PRAGMA foreign_keys = ON")
 db.executescript(Path("migrations/0001_radar.sql").read_text())
 db.executescript(Path("migrations/0002_index.sql").read_text())
+db.executescript(Path("migrations/0003_index_alerts.sql").read_text())
 for line in sys.stdin:
     with db:
         for query in json.loads(line):

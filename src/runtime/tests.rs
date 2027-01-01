@@ -1,7 +1,7 @@
 use super::*;
 use futures::executor::block_on;
 use hmac::{Hmac, Mac};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::Sha256;
 use std::{
@@ -34,6 +34,25 @@ impl Sqlite {
         let reader = BufReader::new(child.stdout.take().unwrap());
         Self(RefCell::new(child), RefCell::new(reader))
     }
+
+    fn query<T: DeserializeOwned>(&self, statements: impl Serialize) -> Result<Vec<T>> {
+        writeln!(
+            self.0.borrow_mut().stdin.as_mut().unwrap(),
+            "{}",
+            json!(statements)
+        )?;
+        let mut line = String::new();
+        self.1.borrow_mut().read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn outbox(&self) -> Vec<Value> {
+        self.query(json!([{
+            "sql": "SELECT event_id, outcome FROM outbox ORDER BY event_id",
+            "args": []
+        }]))
+        .unwrap()
+    }
 }
 
 impl Drop for Sqlite {
@@ -47,14 +66,7 @@ impl Drop for Sqlite {
 
 impl Database for Sqlite {
     async fn batch<T: DeserializeOwned>(&self, statements: &[store::Statement]) -> Result<Vec<T>> {
-        writeln!(
-            self.0.borrow_mut().stdin.as_mut().unwrap(),
-            "{}",
-            json!(statements)
-        )?;
-        let mut line = String::new();
-        self.1.borrow_mut().read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        self.query(statements)
     }
 }
 
@@ -879,6 +891,189 @@ fn index_promise() -> Value {
         "next_source":"https://example.org/plan"
     });
     list
+}
+
+const WEEKLY_INDEX_PROMISE: &str = r#"{"events":[{"id":"plan","scope":"weekly","type":"announcement","effective_at":"2026-12-29T00:00:00Z","url":"https://example.org/plan"}]}"#;
+
+#[test]
+fn index_alert_after_withdrawal_is_sent_once() {
+    let plan = index_promise().to_string();
+    let mut counts = Vec::new();
+    for (index_first, codex_time) in [
+        (false, "2026-12-28T23:55:00Z"),
+        (true, "2026-12-28T23:55:00Z"),
+        (false, "2026-12-29T00:00:00Z"),
+    ] {
+        let db = Sqlite::new();
+        let codex = json!({"events": [{
+            "id": "plan", "type": "announcement", "effective_at": codex_time,
+            "url": "https://example.org/codex"
+        }]})
+        .to_string();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        assert!(feeds.posts.borrow().is_empty());
+        if index_first {
+            feeds.index = &plan;
+        } else {
+            feeds.codex = &codex;
+        }
+        tick(&db, &feeds, NOW + 300);
+        feeds.index = &plan;
+        feeds.codex = &codex;
+        tick(&db, &feeds, NOW + 600);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+        assert_eq!(db.outbox()[0]["outcome"], "delivered");
+        let history = get(&db, "/v1/events", NOW + 600).1["events"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 1);
+
+        feeds.index = INDEX;
+        tick(&db, &feeds, NOW + 900);
+        assert_eq!(get(&db, "/v1/current", NOW + 900).1["events"], history);
+        feeds.index = &plan;
+        let now = NOW + 1200;
+        block_on(async {
+            let (a, b) = futures::join!(
+                poll(&db, &feeds, Source::Index, now, true),
+                poll(&db, &feeds, Source::Index, now, true)
+            );
+            a.unwrap();
+            b.unwrap();
+        });
+        let pending = db
+            .outbox()
+            .iter()
+            .filter(|row| row["outcome"].is_null())
+            .count();
+        tick(&db, &feeds, now);
+        let current = get(&db, "/v1/current", now).1;
+        let restored = get(&db, "/v1/events", now).1;
+        counts.push((
+            index_first,
+            codex_time,
+            pending,
+            db.outbox().len(),
+            feeds.posts.borrow().len(),
+            current["events"].as_array().unwrap().len(),
+            restored["events"].as_array().unwrap().len(),
+        ));
+    }
+    assert_eq!(
+        counts,
+        [
+            (false, "2026-12-28T23:55:00Z", 0, 1, 1, 1, 1),
+            (true, "2026-12-28T23:55:00Z", 0, 1, 1, 1, 1),
+            (false, "2026-12-29T00:00:00Z", 0, 1, 1, 1, 1),
+        ],
+        "(Index first, Codex time, pending, outbox, posts, current, history)"
+    );
+}
+
+#[test]
+fn index_alert_for_a_shared_weekly_promise_is_sent_once() {
+    let plan = index_promise().to_string();
+    let mut counts = Vec::new();
+    for first in [Some(Source::Index), Some(Source::Codex), None] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        assert!(db.outbox().is_empty());
+        feeds.index = &plan;
+        feeds.codex = WEEKLY_INDEX_PROMISE;
+        if let Some(first) = first {
+            block_on(poll(&db, &feeds, first, NOW + 300, true)).unwrap();
+            assert_eq!(db.outbox().len(), 1);
+        }
+        let now = NOW + 300;
+        block_on(async {
+            let (a, b) = futures::join!(
+                poll(&db, &feeds, Source::Codex, now, true),
+                poll(&db, &feeds, Source::Index, now, true)
+            );
+            a.unwrap();
+            b.unwrap();
+        });
+        let pending = db
+            .outbox()
+            .iter()
+            .filter(|row| row["outcome"].is_null())
+            .count();
+        tick(&db, &feeds, now);
+        let current = get(&db, "/v1/current", now).1;
+        counts.push((
+            first,
+            pending,
+            feeds.posts.borrow().len(),
+            current["events"].as_array().unwrap().len(),
+        ));
+    }
+    assert_eq!(
+        counts,
+        [
+            (Some(Source::Index), 1, 1, 2),
+            (Some(Source::Codex), 1, 1, 2),
+            (None, 1, 1, 2)
+        ],
+        "(first source, pending, posts, current)"
+    );
+}
+
+#[test]
+fn index_alert_keeps_distinct_weekly_promises() {
+    let plan = index_promise().to_string();
+    for (time, post) in [
+        ("2026-12-29T00:00:00Z", "https://example.org/other"),
+        ("2026-12-29T00:05:00Z", "https://example.org/plan"),
+    ] {
+        let db = Sqlite::new();
+        let codex = json!({"events": [{
+            "id": "plan", "scope": "weekly", "type": "announcement",
+            "effective_at": time, "url": post
+        }]})
+        .to_string();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &plan;
+        feeds.codex = &codex;
+        tick(&db, &feeds, NOW + 300);
+        let posts = feeds.posts.borrow();
+        assert_eq!(posts.len(), 2, "{time} {post}");
+        assert_ne!(posts[0].id, posts[1].id);
+        assert_eq!(db.outbox().len(), 2);
+    }
+}
+
+#[test]
+fn index_alert_for_a_later_weekly_report_keeps_the_retry_key() {
+    let plan = index_promise().to_string();
+    for index_first in [true, false] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        if index_first {
+            feeds.index = &plan;
+        } else {
+            feeds.codex = WEEKLY_INDEX_PROMISE;
+        }
+        feeds.response = 429;
+        tick(&db, &feeds, NOW + 300);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+        assert!(db.outbox()[0]["outcome"].is_null());
+
+        feeds.index = &plan;
+        feeds.codex = WEEKLY_INDEX_PROMISE;
+        feeds.response = 204;
+        tick(&db, &feeds, NOW + 600);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+        assert_eq!(db.outbox().len(), 1);
+
+        tick(&db, &feeds, NOW + 1200);
+        let posts = feeds.posts.borrow();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].id, posts[1].id);
+        assert_eq!(posts[0].body, posts[1].body);
+        assert_eq!(db.outbox()[0]["outcome"], "delivered");
+    }
 }
 
 fn index_tick(db: &Sqlite, list: &Value, now: i64) -> Value {

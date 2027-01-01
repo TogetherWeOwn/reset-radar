@@ -30,7 +30,7 @@ The smoke test loads the built Worker in Node. It substitutes in-memory SQLite f
 
 Install Wrangler 4. Leave the placeholder database ID in `wrangler.toml` for local use. Keep both webhook secrets unset to avoid sending alerts.
 
-Apply both migrations in order, `migrations/0001_radar.sql` then `migrations/0002_index.sql`. Wrangler skips migrations it has already applied. The second migration adds the `index` source and stores its ETag and polling interval.
+Apply the migrations in order. Wrangler skips migrations it has already applied. `migrations/0002_index.sql` adds the `index` source and stores its ETag and polling interval. `migrations/0003_index_alerts.sql` replaces the report trigger and preserves existing events, reports, and delivery records.
 
 ```sh
 npx wrangler d1 migrations apply reset-radar --local
@@ -53,7 +53,7 @@ A fresh database starts with 503 health. Expect 200 after all feeds succeed. Ins
 
 1. Create a D1 database named `reset-radar` or select an existing one. Replace the placeholder `database_id` in `wrangler.toml` with its ID. Keep the binding named `DB`.
 2. Before changing an existing database, record its D1 Time Travel bookmark and the current Worker version.
-3. For an authorized remote setup, run `npx wrangler d1 migrations apply reset-radar --remote`. Check the target database before confirming. Verify both migrations are applied before starting the new Worker. Older versions cannot read the `index` source row, so coordinate the migration with deployment.
+3. For an authorized remote setup, run `npx wrangler d1 migrations apply reset-radar --remote`. Check the target database before confirming. Verify the migrations are applied before starting the new Worker. Older versions cannot read the `index` source row, so coordinate the migration with deployment.
 4. To enable alerts, configure `WEBHOOK_URL` and `WEBHOOK_SECRET` as encrypted Worker secrets. Use one HTTPS destination without embedded credentials and a random signing secret shared with its receiver. Keep secret values out of Wrangler configuration and version control.
 5. Check the [receiver contract](../README.md#webhook-contract) before enabling the five-minute trigger. There is no public registration route.
 

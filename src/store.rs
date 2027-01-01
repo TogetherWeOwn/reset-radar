@@ -219,8 +219,13 @@ pub struct Delivery {
 pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
     let expire = Statement {
         sql: "UPDATE outbox SET outcome='failed'
-              WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR NOT EXISTS (
-                 SELECT 1 FROM reports WHERE event_id=outbox.event_id AND active=1
+              WHERE outcome IS NULL AND due_at<=?1 AND (attempts>=?2 OR (
+                  NOT EXISTS (SELECT 1 FROM reports WHERE event_id=outbox.event_id AND active=1)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cross_scope_support AS support
+                      JOIN evidence ON evidence.event_id=support.event_id AND evidence.url=support.url
+                      WHERE support.event_id=outbox.event_id
+                  )
               ))",
         args: vec![json!(now), json!(MAX_ATTEMPTS)],
     };

@@ -896,6 +896,173 @@ fn index_promise() -> Value {
 const WEEKLY_INDEX_PROMISE: &str = r#"{"events":[{"id":"plan","scope":"weekly","type":"announcement","effective_at":"2026-12-29T00:00:00Z","url":"https://example.org/plan"}]}"#;
 
 #[test]
+fn index_alert_queues_after_a_silent_cross_scope_counterpart() {
+    let plan = index_promise().to_string();
+    let mut counts = Vec::new();
+    for (first, second) in [
+        (Source::Index, Source::Codex),
+        (Source::Codex, Source::Index),
+    ] {
+        for first_import in [true, false] {
+            let db = Sqlite::new();
+            let mut feeds = Fixtures::default();
+            if first_import {
+                block_on(poll(&db, &feeds, second, NOW, true)).unwrap();
+            } else {
+                tick(&db, &feeds, NOW - 300);
+            }
+            feeds.index = &plan;
+            feeds.codex = WEEKLY_INDEX_PROMISE;
+            block_on(poll(&db, &feeds, first, NOW, first_import)).unwrap();
+            assert!(db.outbox().is_empty(), "{first:?} {first_import}");
+
+            let now = NOW + 300;
+            block_on(poll(&db, &feeds, second, now, true)).unwrap();
+            let queued = db.outbox().len();
+            tick(&db, &feeds, now);
+            counts.push((first, first_import, queued, feeds.posts.borrow().len()));
+        }
+    }
+    assert_eq!(
+        counts,
+        [
+            (Source::Index, true, 1, 1),
+            (Source::Index, false, 1, 1),
+            (Source::Codex, true, 1, 1),
+            (Source::Codex, false, 1, 1),
+        ],
+        "(first source, first import, queued, sent)"
+    );
+}
+
+#[test]
+fn index_alert_reuses_supported_event_when_the_returning_time_differs() {
+    let db = Sqlite::new();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.codex = r#"{"events":[{"id":"plan","type":"announcement","effective_at":"2026-12-28T23:55:00Z","url":"https://example.org/codex"}]}"#;
+    tick(&db, &feeds, NOW + 300);
+    let mut plan = index_promise();
+    let original = plan.to_string();
+    feeds.index = &original;
+    tick(&db, &feeds, NOW + 600);
+    assert_eq!(db.outbox().len(), 1);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+    let history = get(&db, "/v1/events", NOW + 600).1["events"].clone();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+
+    feeds.index = INDEX;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(get(&db, "/v1/current", NOW + 900).1["events"], history);
+    plan["codex"]["next"] = json!("2026-12-28T23:58:00Z");
+    let revised = plan.to_string();
+    feeds.index = &revised;
+    let now = NOW + 1200;
+    block_on(async {
+        let (a, b) = futures::join!(
+            poll(&db, &feeds, Source::Index, now, true),
+            poll(&db, &feeds, Source::Index, now, true)
+        );
+        a.unwrap();
+        b.unwrap();
+    });
+    let queued = db.outbox().len();
+    tick(&db, &feeds, now);
+    assert_eq!(
+        (
+            queued,
+            feeds.posts.borrow().len(),
+            get(&db, "/v1/current", now).1["events"].clone(),
+            get(&db, "/v1/events", now).1["events"].clone(),
+        ),
+        (1, 1, history.clone(), history),
+        "(outbox rows, sends, current, history)"
+    );
+}
+
+#[test]
+fn index_alert_deduplicates_all_codex_scopes() {
+    let plan = index_promise().to_string();
+    let mut duplicates = Vec::new();
+    for scope in [
+        "weekly",
+        "session",
+        "free",
+        "pro",
+        "plus",
+        "team",
+        "max",
+        "enterprise",
+        "api",
+        "paid",
+    ] {
+        let codex = WEEKLY_INDEX_PROMISE.replace("weekly", scope);
+        for first in [Source::Index, Source::Codex] {
+            let db = Sqlite::new();
+            let mut feeds = Fixtures::default();
+            tick(&db, &feeds, NOW);
+            feeds.index = &plan;
+            feeds.codex = &codex;
+            let now = NOW + 300;
+            block_on(poll(&db, &feeds, first, now, true)).unwrap();
+            let second = if first == Source::Index {
+                Source::Codex
+            } else {
+                Source::Index
+            };
+            block_on(poll(&db, &feeds, second, now, true)).unwrap();
+            let queued = db.outbox().len();
+            tick(&db, &feeds, now);
+            let sent = feeds.posts.borrow().len();
+            let current = get(&db, "/v1/current", now).1;
+            assert_eq!(current["events"].as_array().unwrap().len(), 2);
+            if (queued, sent) != (1, 1) {
+                duplicates.push((scope, first, queued, sent));
+            }
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "(scope, first, queued, sent): {duplicates:?}"
+    );
+}
+
+#[test]
+fn index_alert_retries_after_withdrawal_with_cross_scope_support() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.index = &plan;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 300);
+    assert_eq!(feeds.posts.borrow().len(), 1);
+    assert!(db.outbox()[0]["outcome"].is_null());
+
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    tick(&db, &feeds, NOW + 600);
+    feeds.index = INDEX;
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 900);
+    let current = get(&db, "/v1/current", NOW + 900).1;
+    assert_eq!(current["events"].as_array().unwrap().len(), 1);
+    assert_eq!(current["events"][0]["scope"], "weekly");
+    assert_eq!(db.outbox().len(), 1);
+    assert!(db.outbox()[0]["outcome"].is_null());
+    assert_eq!(feeds.posts.borrow().len(), 1);
+
+    tick(&db, &feeds, NOW + 1200);
+    let posts = feeds.posts.borrow();
+    let outbox = db.outbox();
+    assert_eq!(
+        (posts.len(), outbox.len(), &outbox[0]["outcome"]),
+        (2, 1, &json!("delivered"))
+    );
+    assert_eq!(posts[0].id, posts[1].id);
+    assert_eq!(posts[0].body, posts[1].body);
+}
+
+#[test]
 fn index_alert_after_withdrawal_is_sent_once() {
     let plan = index_promise().to_string();
     let mut counts = Vec::new();

@@ -1,5 +1,32 @@
 DROP TRIGGER merge_report;
 
+CREATE INDEX events_by_time ON events(effective_at);
+
+-- A scoped report can support an Index alert for the same provider, time, and post.
+CREATE VIEW cross_scope_support AS
+SELECT event.id AS event_id, other.id AS counterpart_id, shared.url
+FROM events AS event
+JOIN events AS other ON other.effective_at=event.effective_at
+  AND other.body->>'provider'=event.body->>'provider'
+JOIN reports AS counterpart ON counterpart.event_id=other.id AND counterpart.active=1
+  AND counterpart.effective_at=event.effective_at
+JOIN evidence AS shared ON shared.event_id=other.id
+WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
+  AND other.body->>'kind'='reset' AND other.body->>'status'='announced'
+  AND shared.url NOT IN (
+      'https://theresetcompany.ai', 'https://theresetcompany.ai/api/v1/resets.json',
+      'https://codex-reset.com/api/feed', 'https://reset-tracker.com/feed.xml',
+      'https://www.clauderesets.com/feed.xml', 'https://musecode-resets.com/rss/resets.xml'
+  )
+  AND (
+      (event.body->>'scope'='all' AND other.body->>'scope'<>'all' AND counterpart.source<>'index'
+       AND (event.source='index' OR EXISTS (
+           SELECT 1 FROM reports WHERE event_id=event.id AND source='index'
+             AND effective_at=event.effective_at
+       )))
+      OR (event.body->>'scope'<>'all' AND other.body->>'scope'='all' AND counterpart.source='index')
+  );
+
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT INTO reports(series, source, effective_at, predicted, event_id)
     VALUES (NEW.series, NEW.source, NEW.effective_at, NEW.body->>'status'='predicted', COALESCE((
@@ -9,7 +36,7 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
               source <> NEW.source AND NOT EXISTS (
                   SELECT 1 FROM reports WHERE series=NEW.series AND event_id=events.id
                     -- A returning Index time can rejoin a promise another report still supports.
-                    AND (NEW.source<>'index' OR active=1 OR effective_at<>NEW.effective_at)
+                    AND (NEW.source<>'index' OR active=1)
               )
           ))
           AND EXISTS (SELECT 1 FROM reports WHERE event_id=events.id AND active=1 AND series<>NEW.series)
@@ -33,28 +60,15 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
 
     -- A first import may have won the race to insert this tick's event.
     INSERT OR IGNORE INTO outbox(event_id, due_at)
-    SELECT event_id, NEW.now FROM reports JOIN events ON events.id = reports.event_id
+    SELECT reports.event_id, NEW.now FROM reports JOIN events ON events.id = reports.event_id
     WHERE series = NEW.series AND NEW.notify AND body->>'status' <> 'predicted'
       AND unixepoch(body->>'observed_at') / 300 = CAST(NEW.now AS INTEGER) / 300
-      -- The Index has no weekly label. A shared post and exact time can still identify one alert.
+      -- Only a counterpart with a queued or completed delivery can suppress this alert.
       AND NOT EXISTS (
-          SELECT 1 FROM events AS other
-          JOIN reports AS counterpart ON counterpart.event_id=other.id AND counterpart.active=1
-          JOIN evidence AS shared ON shared.event_id=other.id
-          WHERE other.topic=CASE
-                WHEN NEW.source='index' AND NEW.topic='["codex","all","reset","announced"]'
-                THEN '["codex","weekly","reset","announced"]'
-                WHEN NEW.source='codex' AND NEW.topic='["codex","weekly","reset","announced"]'
-                THEN '["codex","all","reset","announced"]'
-            END
-            AND counterpart.source=CASE NEW.source WHEN 'index' THEN 'codex' ELSE 'index' END
-            AND other.effective_at=NEW.effective_at AND counterpart.effective_at=NEW.effective_at
-            AND shared.url=NEW.urls->>0
-            AND shared.url NOT IN ('https://theresetcompany.ai', 'https://codex-reset.com/api/feed')
-            AND (
-                unixepoch(other.body->>'observed_at') / 300 < CAST(NEW.now AS INTEGER) / 300
-                OR EXISTS (SELECT 1 FROM outbox WHERE event_id=other.id)
-            )
+          SELECT 1 FROM cross_scope_support AS support
+          JOIN outbox ON outbox.event_id=support.counterpart_id
+          WHERE support.event_id=reports.event_id AND events.effective_at=NEW.effective_at
+            AND support.url=NEW.urls->>0
       );
 
     INSERT OR IGNORE INTO evidence(event_id, url)

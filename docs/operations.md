@@ -30,7 +30,7 @@ The smoke test loads the built Worker in Node. It substitutes in-memory SQLite f
 
 Install Wrangler 4. Leave the placeholder database ID in `wrangler.toml` for local use. Keep both webhook secrets unset to avoid sending alerts.
 
-Apply the migrations in order. Wrangler skips migrations it has already applied. `migrations/0002_index.sql` adds the `index` source and stores its ETag and polling interval. `migrations/0003_index_alerts.sql` replaces the report trigger and preserves existing events, reports, and delivery records. It recovers the post for legacy deliveries and active Index reports when the event has a single evidence link besides Index attribution and that link identifies a post. If an active Index report has ambiguous evidence, the migration clears the Index ETag so the next due poll requests a full snapshot.
+Apply the migrations in order. Wrangler skips migrations it has already applied. `migrations/0002_index.sql` adds the `index` source and stores its ETag and polling interval. `migrations/0003_index_alerts.sql` replaces the report trigger and preserves existing events, reports, and delivery records. It recovers the post for legacy deliveries and active announced reset reports across sources when the event has a single evidence link besides Index attribution and that link identifies a post. If a source has an active announced reset report without a recovered post, the migration clears that source's ETag so its next due poll requests a full snapshot.
 
 ```sh
 npx wrangler d1 migrations apply reset-radar --local

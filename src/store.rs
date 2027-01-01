@@ -225,6 +225,10 @@ pub async fn claim(db: &impl Database, now: i64) -> Result<Vec<Delivery>> {
                       SELECT 1 FROM cross_scope_support AS support
                       WHERE support.event_id=outbox.event_id AND support.url=outbox.post_url
                   )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM index_delivery_support AS support
+                      WHERE support.event_id=outbox.event_id
+                  )
               ))",
         args: vec![json!(now), json!(MAX_ATTEMPTS)],
     };

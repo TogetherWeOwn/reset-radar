@@ -15,9 +15,8 @@ SELECT column1 AS url FROM (VALUES
 -- Legacy evidence is per event. Recover a delivery post only when one link
 -- remains after removing Index attribution. Reports gain posts on their next poll.
 UPDATE outbox SET post_url=(
-    SELECT min(url) FROM evidence JOIN events ON events.id=evidence.event_id
-    WHERE evidence.event_id=outbox.event_id
-      AND (events.source<>'index' OR url<>'https://theresetcompany.ai')
+    SELECT min(url) FROM evidence
+    WHERE evidence.event_id=outbox.event_id AND url<>'https://theresetcompany.ai'
     HAVING count(*)=1 AND min(url) NOT IN (SELECT url FROM source_urls)
 )
 WHERE event_id IN (
@@ -43,6 +42,16 @@ WHERE event.body->>'kind'='reset' AND event.body->>'status'='announced'
        )))
       OR (event.body->>'scope'<>'all' AND other.body->>'scope'='all' AND counterpart.source='index')
   );
+
+-- A returning Index report can support an earlier delivery for the exact promise.
+CREATE VIEW index_delivery_support AS
+SELECT delivery.event_id, report.event_id AS index_event_id, report.post_url AS url
+FROM reports AS report
+JOIN events AS current ON current.id=report.event_id
+JOIN events AS earlier ON earlier.topic=current.topic AND earlier.effective_at=report.effective_at
+JOIN outbox AS delivery ON delivery.event_id=earlier.id AND delivery.post_url=report.post_url
+WHERE report.source='index' AND report.active=1
+  AND report.post_url NOT IN (SELECT url FROM source_urls);
 
 CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
     INSERT INTO reports(series, source, effective_at, predicted, event_id)
@@ -91,12 +100,12 @@ CREATE TRIGGER merge_report INSTEAD OF INSERT ON incoming BEGIN
             AND support.url=NEW.urls->>0
             AND (
                 EXISTS (SELECT 1 FROM outbox WHERE event_id=support.counterpart_id AND post_url=support.url)
-                -- A scoped report may still support a delivery owned by an earlier Index event.
-                OR (NEW.source='index' AND EXISTS (
-                    SELECT 1 FROM events AS earlier
-                    JOIN outbox ON outbox.event_id=earlier.id AND outbox.post_url=support.url
-                    WHERE earlier.topic=NEW.topic AND earlier.effective_at=NEW.effective_at
-                ))
+                OR EXISTS (
+                    SELECT 1 FROM index_delivery_support AS prior
+                    WHERE prior.url=support.url AND prior.index_event_id=CASE
+                        WHEN NEW.source='index' THEN reports.event_id ELSE support.counterpart_id
+                    END
+                )
             )
       );
 

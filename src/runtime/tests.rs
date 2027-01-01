@@ -1378,6 +1378,140 @@ fn index_alert_retries_only_with_a_matching_live_cross_scope_post() {
 }
 
 #[test]
+fn index_alert_retry_survives_reappearance_when_weekly_promise_moves() {
+    let db = Sqlite::new();
+    let plan = index_promise().to_string();
+    let mut feeds = Fixtures::default();
+    tick(&db, &feeds, NOW);
+    feeds.index = &plan;
+    feeds.response = 429;
+    tick(&db, &feeds, NOW + 300);
+    let original = db.outbox();
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["outcome"].is_null());
+    assert_eq!(feeds.posts.borrow().len(), 1);
+
+    feeds.index = INDEX;
+    feeds.codex = WEEKLY_INDEX_PROMISE;
+    tick(&db, &feeds, NOW + 600);
+    feeds.index = &plan;
+    tick(&db, &feeds, NOW + 900);
+    assert_eq!(db.outbox(), original);
+    let current = get(&db, "/v1/current", NOW + 900).1;
+    let returned = current["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["scope"] == "all")
+        .unwrap();
+    assert_ne!(returned["id"], original[0]["event_id"]);
+
+    let revised = WEEKLY_INDEX_PROMISE.replace("2026-12-29", "2026-12-30");
+    feeds.codex = &revised;
+    feeds.response = 204;
+    tick(&db, &feeds, NOW + 1200);
+
+    let posts = feeds.posts.borrow();
+    let first = &posts[0];
+    let attempts: Vec<_> = posts.iter().filter(|post| post.id == first.id).collect();
+    let outbox = db.outbox();
+    let delivery = outbox
+        .iter()
+        .find(|row| row["event_id"] == first.id)
+        .unwrap();
+    assert_eq!(
+        (
+            attempts.len(),
+            posts.len(),
+            outbox.len(),
+            &delivery["outcome"]
+        ),
+        (2, 3, 2, &json!("delivered")),
+        "(original attempts, total sends, outbox rows, original outcome)"
+    );
+    assert_eq!(attempts[1].body, first.body);
+}
+
+#[test]
+fn index_alert_reappearance_deduplicates_a_later_session_report() {
+    let plan = index_promise().to_string();
+    let mut counts = Vec::new();
+    for shared_post in [true, false] {
+        let db = Sqlite::new();
+        let mut feeds = Fixtures::default();
+        tick(&db, &feeds, NOW);
+        feeds.index = &plan;
+        tick(&db, &feeds, NOW + 300);
+        let original = db.outbox();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0]["outcome"], "delivered");
+
+        feeds.index = INDEX;
+        feeds.codex = WEEKLY_INDEX_PROMISE;
+        tick(&db, &feeds, NOW + 600);
+        feeds.index = &plan;
+        tick(&db, &feeds, NOW + 900);
+        assert_eq!(db.outbox(), original);
+        assert_eq!(feeds.posts.borrow().len(), 1);
+
+        let post = if shared_post { "plan" } else { "other" };
+        let mut snapshot: Value = serde_json::from_str(WEEKLY_INDEX_PROMISE).unwrap();
+        snapshot["events"].as_array_mut().unwrap().push(json!({
+            "id": "session", "scope": "session", "type": "announcement",
+            "effective_at": "2026-12-29T00:00:00Z", "url": format!("https://example.org/{post}")
+        }));
+        let snapshot = snapshot.to_string();
+        feeds.codex = &snapshot;
+        tick(&db, &feeds, NOW + 1200);
+        let current = get(&db, "/v1/current", NOW + 1200).1;
+        assert_eq!(current["events"].as_array().unwrap().len(), 3);
+        counts.push((shared_post, db.outbox().len(), feeds.posts.borrow().len()));
+    }
+    assert_eq!(
+        counts,
+        [(true, 1, 1), (false, 2, 2)],
+        "(matching post, outbox rows, sends)"
+    );
+}
+
+#[test]
+fn index_alert_upgrade_recovers_post_when_index_joined_a_codex_event() {
+    let db = Sqlite::open(true);
+    let plan = index_promise().to_string();
+    let codex = WEEKLY_INDEX_PROMISE.replace("weekly", "all");
+    let mut feeds = Fixtures::default();
+    for source in [Source::Index, Source::Codex] {
+        block_on(poll(&db, &feeds, source, NOW, true)).unwrap();
+    }
+    feeds.codex = &codex;
+    feeds.index = &plan;
+    block_on(poll(&db, &feeds, Source::Codex, NOW + 300, true)).unwrap();
+    block_on(poll(&db, &feeds, Source::Index, NOW + 300, true)).unwrap();
+    let history = get(&db, "/v1/events", NOW + 300).1;
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    let event = &history["events"][0];
+    assert_eq!(
+        event["evidence_urls"],
+        json!(["https://example.org/plan", "https://theresetcompany.ai"])
+    );
+
+    db.query::<Value>("upgrade_index_alerts").unwrap();
+    let outbox = db
+        .query::<Value>(json!([{
+            "sql": "SELECT event_id, events.source, post_url FROM outbox JOIN events ON events.id=event_id",
+            "args": []
+        }]))
+        .unwrap();
+    assert_eq!(
+        outbox,
+        [
+            json!({"event_id": event["id"], "source": "codex", "post_url": "https://example.org/plan"})
+        ]
+    );
+    assert_eq!(get(&db, "/v1/events", NOW + 300).1, history);
+}
+
+#[test]
 fn index_alert_upgrade_preserves_delivered_key_on_replay() {
     let db = Sqlite::open(true);
     let mut feeds = Fixtures::default();

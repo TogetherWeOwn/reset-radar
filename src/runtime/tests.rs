@@ -36,6 +36,17 @@ impl Sqlite {
         let reader = BufReader::new(child.stdout.take().unwrap());
         Self(RefCell::new(child), RefCell::new(reader))
     }
+
+    fn query<T: DeserializeOwned>(&self, statements: impl serde::Serialize) -> Result<Vec<T>> {
+        writeln!(
+            self.0.borrow_mut().stdin.as_mut().unwrap(),
+            "{}",
+            json!(statements)
+        )?;
+        let mut line = String::new();
+        self.1.borrow_mut().read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
 }
 
 impl Drop for Sqlite {
@@ -49,14 +60,7 @@ impl Drop for Sqlite {
 
 impl Database for Sqlite {
     async fn batch<T: DeserializeOwned>(&self, statements: &[store::Statement]) -> Result<Vec<T>> {
-        writeln!(
-            self.0.borrow_mut().stdin.as_mut().unwrap(),
-            "{}",
-            json!(statements)
-        )?;
-        let mut line = String::new();
-        self.1.borrow_mut().read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        self.query(statements)
     }
 }
 

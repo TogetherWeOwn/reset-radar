@@ -1,11 +1,12 @@
 //! Synthetic shadow replay. Run with `cargo test --locked index_comparison -- --nocapture`.
 use super::*;
-use crate::{Event, Kind, Provider, Status};
+use crate::{Event, Kind, Provider, Scope, Status};
 use time::format_description::well_known::Rfc3339;
 
 const COMPLETION: &str = "https://example.test/posts/completion";
 const SCHEDULE: &str = "https://example.test/posts/schedule";
 const INDEX_ONLY: &str = "https://example.test/posts/index-only";
+const INDEX_ESTIMATE: &str = "https://example.test/posts/index-estimate";
 
 fn rss(title: &str, post: &str, effective: &str) -> String {
     format!(
@@ -18,6 +19,7 @@ fn rss(title: &str, post: &str, effective: &str) -> String {
 // availability, independent of when an adapter sees it.
 struct Truth {
     provider: Provider,
+    scope: Scope,
     status: Status,
     post: &'static str,
     effective: &'static str,
@@ -27,6 +29,7 @@ struct Truth {
 const TRUTH: [Truth; 4] = [
     Truth {
         provider: Provider::Codex,
+        scope: Scope::All,
         status: Status::Confirmed,
         post: COMPLETION,
         effective: "2026-12-28T12:00:00Z",
@@ -34,6 +37,7 @@ const TRUTH: [Truth; 4] = [
     },
     Truth {
         provider: Provider::Claude,
+        scope: Scope::All,
         status: Status::Announced,
         post: SCHEDULE,
         effective: "2026-12-28T16:00:00Z",
@@ -41,6 +45,7 @@ const TRUTH: [Truth; 4] = [
     },
     Truth {
         provider: Provider::Claude,
+        scope: Scope::All,
         status: Status::Announced,
         post: SCHEDULE,
         effective: "2026-12-28T17:00:00Z",
@@ -48,6 +53,7 @@ const TRUTH: [Truth; 4] = [
     },
     Truth {
         provider: Provider::Antigravity,
+        scope: Scope::All,
         status: Status::Announced,
         post: INDEX_ONLY,
         effective: "2026-12-29T00:00:00Z",
@@ -59,10 +65,29 @@ impl Truth {
     fn matches(&self, event: &Event) -> bool {
         event.kind == Kind::Reset
             && event.provider == self.provider
+            && event.scope == self.scope
             && event.status == self.status
             && event.effective_at == OffsetDateTime::parse(self.effective, &Rfc3339).unwrap()
             && event.evidence_urls.iter().any(|url| url == self.post)
     }
+}
+
+#[test]
+fn index_comparison_truth_rejects_wrong_scope() {
+    let truth = &TRUTH[0];
+    let mut event = Event {
+        id: "synthetic-reset".into(),
+        provider: truth.provider,
+        scope: truth.scope,
+        kind: Kind::Reset,
+        status: truth.status,
+        observed_at: OffsetDateTime::from_unix_timestamp(truth.available).unwrap(),
+        effective_at: OffsetDateTime::parse(truth.effective, &Rfc3339).unwrap(),
+        evidence_urls: vec![truth.post.into()],
+    };
+    assert!(truth.matches(&event));
+    event.scope = Scope::Weekly;
+    assert!(!truth.matches(&event), "the reset has the wrong scope");
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,6 +104,14 @@ struct Comparison {
 
 fn replay(include_index: bool) -> Comparison {
     let db = Sqlite::new();
+    if !include_index {
+        // A source without a checkpoint row cannot be claimed by the scheduler.
+        db.query::<Value>(json!([{
+            "sql": "DELETE FROM sources WHERE name = ?1",
+            "args": [Source::Index],
+        }]))
+        .unwrap();
+    }
     let mut feeds = Fixtures::default();
     tick(&db, &feeds, NOW);
 
@@ -104,7 +137,7 @@ fn replay(include_index: bool) -> Comparison {
     );
     let mut index: Value = serde_json::from_str(INDEX).unwrap();
     index["codex"] = json!({
-        "status": "estimate", "next": null,
+        "status": "estimate", "next": "2026-12-28T19:00:00Z", "next_source": INDEX_ESTIMATE,
         "last": {"at": TRUTH[0].effective, "source": COMPLETION}
     });
     index["claude"] = json!({
@@ -152,12 +185,36 @@ fn replay(include_index: bool) -> Comparison {
             include_index && step < 4,
             "a 304 keeps the timed promise and a date-only update withdraws it"
         );
+        let expected_schedule = match (include_index, step) {
+            (false, 1) => None,
+            (false, 2 | 3) | (true, 1 | 2) => Some(&TRUTH[1]),
+            _ => Some(&TRUTH[2]),
+        };
+        let claude_schedule: Vec<_> = current
+            .iter()
+            .filter(|event| {
+                event.provider == Provider::Claude
+                    && event.kind == Kind::Reset
+                    && event.status == Status::Announced
+            })
+            .collect();
+        match (expected_schedule, claude_schedule.as_slice()) {
+            (None, []) => {}
+            (Some(truth), [event]) if truth.matches(event) => {}
+            _ => panic!("unexpected current Claude schedule at step {step}: {claude_schedule:?}"),
+        }
     }
     if include_index {
         assert_eq!(
             feeds.index_tags.borrow()[2].as_deref(),
             Some(r#""v1""#),
             "the 304 was requested with the previous ETag"
+        );
+    } else {
+        assert_eq!(
+            feeds.index_tags.borrow().len(),
+            0,
+            "the baseline must never request Index"
         );
     }
 
@@ -185,6 +242,10 @@ fn replay(include_index: bool) -> Comparison {
     let mut notified = [0; TRUTH.len()];
     for post in posts.iter() {
         let event = events.iter().find(|event| event.id == post.id).unwrap();
+        assert!(
+            event.evidence_urls.iter().all(|url| url != INDEX_ESTIMATE),
+            "an Index estimate must never trigger an alert"
+        );
         match TRUTH.iter().position(|truth| truth.matches(event)) {
             Some(case) => notified[case] += 1,
             None => false_alerts += 1,

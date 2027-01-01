@@ -10,6 +10,8 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
 };
 
+mod index_comparison;
+
 const NOW: i64 = 1798459500;
 const CODEX: &str = include_str!("../../tests/fixtures/codex.json");
 const TRACKER: &str = include_str!("../../tests/fixtures/tracker.xml");
@@ -53,7 +55,6 @@ impl Sqlite {
         self.1.borrow_mut().read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     }
-
     fn outbox(&self) -> Vec<Value> {
         self.query(json!([{
             "sql": "SELECT event_id, outcome FROM outbox ORDER BY event_id",
